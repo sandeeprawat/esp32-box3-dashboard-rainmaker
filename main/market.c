@@ -31,6 +31,12 @@ bool parse_market(const market_t *market, const char *body, series_t *out)
         return false;
     }
 
+    const char *zone = getenv("TZ");
+    char *previous_zone = zone ? strdup(zone) : NULL;
+    if (zone && !previous_zone) {
+        cJSON_Delete(root);
+        return false;
+    }
     setenv("TZ", market->timezone, 1);
     tzset();
     int day = -1;
@@ -92,7 +98,9 @@ bool parse_market(const market_t *market, const char *body, series_t *out)
         strftime(finish, sizeof(finish), "%H:%M %Z", &last);
         snprintf(out->window, sizeof(out->window), "%s-%s", start, finish);
     }
-    setenv("TZ", "UTC0", 1);
+    if (previous_zone) setenv("TZ", previous_zone, 1);
+    else unsetenv("TZ");
+    free(previous_zone);
     tzset();
     cJSON_Delete(root);
     return out->count != 0;

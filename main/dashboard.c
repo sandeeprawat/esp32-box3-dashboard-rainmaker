@@ -1,7 +1,9 @@
 #include "dashboard.h"
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "bsp/esp-bsp.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -10,6 +12,7 @@
 #include "esp_rmaker_mqtt.h"
 #include "esp_rmaker_on_network_chal_resp.h"
 #include "esp_rmaker_standard_types.h"
+#include "esp_rmaker_time_sync.h"
 #include "esp_timer.h"
 #include "esp_attr.h"
 #include "esp_system.h"
@@ -164,7 +167,7 @@ static esp_err_t write_setting(const esp_rmaker_device_t *dev, const esp_rmaker_
             return ESP_ERR_INVALID_ARG;
 #ifdef CONFIG_VOICE_ENABLED
         if (param == volume) {
-            if (!voice_volume(value.val.i)) return ESP_FAIL;
+            if (!esp_rmaker_is_local_only() && !voice_volume(value.val.i)) return ESP_FAIL;
         } else
 #endif
         {
@@ -220,7 +223,17 @@ static bool start_node(bool local)
             esp_rmaker_param_add_ui_type(ticker[i], ESP_RMAKER_UI_DROPDOWN) != ESP_OK ||
             esp_rmaker_device_add_param(dev, ticker[i]) != ESP_OK) return false;
     }
-    return esp_rmaker_node_add_device(node, dev) == ESP_OK && esp_rmaker_start() == ESP_OK;
+    if (esp_rmaker_node_add_device(node, dev) != ESP_OK) return false;
+    char *zone = esp_rmaker_time_get_timezone_posix();
+    if (zone) {
+        setenv("TZ", zone, 1);
+        tzset();
+        free(zone);
+    } else {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_rmaker_time_set_timezone("Asia/Kolkata"));
+    }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_rmaker_timezone_service_enable());
+    return esp_rmaker_start() == ESP_OK;
 }
 
 bool dashboard_start_local(void)

@@ -8,6 +8,8 @@ The dashboard reuses saved Wi-Fi. On an unclaimed board, first install the one-t
 2. **Alternatively, on the same local network:** Use [Home](https://github.com/espressif/esp-rainmaker-home/blob/HEAD/test/tests/02_provisioning/04_on_network/on_network.feature) or [Classic for Android](https://github.com/espressif/esp-rainmaker-android/blob/master/app/src/main/java/com/espressif/ui/activities/OnNetworkDiscoveryActivity.java) with mDNS and TCP port 8080 available. Tap **Cloud > On Network** on the BOX-3. In the app use **Add Device > On Network**, choose the BOX-3 under **Discover Devices** and enter the proof of possession shown on its screen. Tap **Stop pairing** to close the window early.
 3. After linking, use **Dashboard** from other networks. Change **Brightness** (5-100%), **Volume** (voice builds only), and the **Upper** and **Lower** market selections. **City** uses the first Open-Meteo search result; use the touchscreen for ambiguous names. Failed searches retain the saved location. **Indoor** shows the latest temperature and relative humidity from an attached AHT30 dock, reported at most once per minute.
 
+The clock syncs over SNTP. RainMaker's Time service defaults to `Asia/Kolkata` if there is no saved time zone. Change it in device settings; market hours still follow their exchanges.
+
 The cloud receives the city label, dashboard settings and indoor readings. Voice authentication and audio use the separate voice relay, not RainMaker. The device stores RainMaker credentials in `fctry` at `0x910000`. Keep local build settings, device images and backups private.
 
 ## Markets
