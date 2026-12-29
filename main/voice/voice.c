@@ -158,8 +158,8 @@ static void microphone(void *unused)
                 continue;
             }
             if (!pressed && !detect_word(local)) continue;
+            // WakeNet9 Hi ESP faults in model_clean; discard only our partial input window.
             used = 0;
-            if (wake->clean) wake->clean(detector);
             vad_reset_trigger(vad);
             manual = pressed;
             recording = true;
@@ -169,6 +169,7 @@ static void microphone(void *unused)
             voice_io.finished = false;
             voice_io.interrupt = pressed;
             voice_io.active = true;
+            ESP_LOGI("voice", "Capture started by %s", manual ? "BOOT" : "WakeNet");
             continue; // Never publish the trigger or any earlier microphone samples.
         }
 

@@ -154,6 +154,7 @@ static void dispatch(size_t length)
         configured = true;
     } else if (!strcmp(kind, "response.done")) {
         voice_io.answering = false;
+        ESP_LOGI("voice", "Realtime response finished");
     } else if (!strcmp(kind, "response.created")) {
         if (!voice_io.active && !mute_reply) voice_io.answering = true;
     } else if (!strcmp(kind, "error")) {
