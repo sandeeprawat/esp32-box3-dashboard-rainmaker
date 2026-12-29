@@ -17,6 +17,7 @@
 #include "esp_attr.h"
 #include "esp_system.h"
 #include "location.h"
+#include "widgets.h"
 #include "voice/voice.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -26,16 +27,16 @@ static esp_rmaker_param_t *brightness, *city, *ticker[2], *indoor;
 #ifdef CONFIG_VOICE_ENABLED
 static esp_rmaker_param_t *volume;
 #endif
-static atomic_bool started;
-#if defined(CONFIG_ESP_RMAKER_ENABLE_PROV_LOCAL_CTRL) || defined(CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE)
+static atomic_bool started, failed;
+static atomic_uint last_command_sec;
 static bool pairing;
-#endif
 #ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
 static atomic_bool cancel_pair;
+static int64_t error_until;
 #endif
 static atomic_int selection[2] = {0, 1};
 static QueueHandle_t searches;
-static lv_obj_t *status, *pair_button, *code;
+static lv_obj_t *status, *wifi_status, *remote_status, *pair_button, *code, *ble;
 // Only a software restart from the Cloud tab may enter the one-shot pairing boot.
 static RTC_NOINIT_ATTR uint32_t ble_request;
 #define BLE_REQUEST 0x424c4533U
@@ -76,7 +77,10 @@ static void pair_worker(void *arg)
     bool ok = esp_rmaker_on_network_chal_resp_start(&cfg) == ESP_OK;
     bsp_display_lock(0);
     if (ok) lv_label_set_text_fmt(code, "Proof of possession:\n%s", pop);
-    else lv_label_set_text(code, "Pairing unavailable");
+    else {
+        lv_label_set_text(code, "Pairing unavailable");
+        error_until = esp_timer_get_time() + 5000000;
+    }
     bsp_display_unlock();
     if (ok) {
         for (int i = 0; i < 180 && !cancel_pair && esp_rmaker_is_mqtt_connected() &&
@@ -101,22 +105,74 @@ static void toggle_pair(lv_event_t *event)
     if (!started || !esp_rmaker_is_mqtt_connected()) return;
     cancel_pair = false;
     pairing = true;
+    error_until = 0;
+    lv_obj_set_hidden(remote_status, true);
+    lv_label_set_text(code, "Starting pairing...");
     if (xTaskCreate(pair_worker, "pair", 6144, NULL, 4, NULL) == pdPASS)
         lv_label_set_text(lv_obj_get_child(pair_button, 0), "Stop pairing");
     else {
         pairing = false;
         lv_label_set_text(code, "Not enough memory");
+        error_until = esp_timer_get_time() + 5000000;
     }
 }
 
 #endif
+
+static void refresh_cloud(lv_timer_t *timer)
+{
+    bool wifi = widget_has_ip();
+    bool ready = started;
+    bool connected = wifi && ready && esp_rmaker_is_mqtt_connected();
+    const char *state = failed ? "RainMaker unavailable" :
+                        !wifi ? "RainMaker offline" :
+                        !widget_online() ? "Waiting for clock" :
+                        !ready ? "Starting RainMaker" :
+                        connected ? "RainMaker online" : "RainMaker connecting";
+    if (strcmp(state, lv_label_get_text(status))) {
+        lv_label_set_text(status, state);
+        lv_obj_set_style_text_color(status, lv_color_hex(connected ? 0x2ED47A : 0xFFBF69), 0);
+        ESP_LOGI("dashboard", "%s", state);
+    }
+    const char *link = wifi ? "Wi-Fi connected" : "Wi-Fi disconnected";
+    if (strcmp(link, lv_label_get_text(wifi_status))) lv_label_set_text(wifi_status, link);
+    lv_obj_set_state(pair_button, LV_STATE_DISABLED, !connected && !pairing);
+    if (ble) lv_obj_set_state(ble, LV_STATE_DISABLED, !ready || pairing);
+#ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
+    if (error_until && esp_timer_get_time() >= error_until) {
+        lv_label_set_text(code, "");
+        error_until = 0;
+    }
+#endif
+    lv_obj_set_hidden(remote_status, pairing || lv_label_get_text(code)[0]);
+    if (pairing) return;
+
+    // Challenge-response mapping is cloud-side. Only an incoming cloud write proves remote control.
+    unsigned last = last_command_sec;
+    char text[80];
+    if (last) {
+        unsigned minutes = ((unsigned)(esp_timer_get_time() / 1000000) - last) / 60;
+        if (minutes) snprintf(text, sizeof(text), "Last cloud command\n%u min ago", minutes);
+        else strlcpy(text, "Cloud command received\nJust now", sizeof(text));
+    } else {
+        strlcpy(text, connected ? "Check remote control:\nAdjust brightness in Home" :
+                                 "No cloud commands\nsince startup", sizeof(text));
+    }
+    if (strcmp(text, lv_label_get_text(remote_status))) lv_label_set_text(remote_status, text);
+}
 
 void dashboard_create(lv_obj_t *page)
 {
     status = lv_label_create(page);
     lv_obj_set_style_text_font(status, &lv_font_montserrat_20, 0);
     lv_label_set_text(status, "RainMaker: waiting");
-    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 4);
+    wifi_status = lv_label_create(page);
+    lv_obj_align(wifi_status, LV_ALIGN_TOP_MID, 0, 31);
+    remote_status = lv_label_create(page);
+    lv_obj_set_style_text_align(remote_status, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(remote_status, &lv_font_montserrat_18, 0);
+    lv_obj_align(remote_status, LV_ALIGN_TOP_MID, 0, 56);
     lv_obj_t *hint = lv_label_create(page);
 #ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
     lv_label_set_text(hint, "Pair for 3 min. BLE restarts the device.");
@@ -124,17 +180,17 @@ void dashboard_create(lv_obj_t *page)
 #else
     lv_label_set_text(hint, "Registration only - no pairing");
 #endif
-    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 44);
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 110);
     code = lv_label_create(page);
     lv_obj_set_style_text_align(code, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(code, &lv_font_montserrat_18, 0);
     lv_label_set_text(code, "");
-    lv_obj_align(code, LV_ALIGN_TOP_MID, 0, 70);
+    lv_obj_align(code, LV_ALIGN_TOP_MID, 0, 56);
     pair_button = lv_button_create(page);
     lv_obj_align(pair_button, LV_ALIGN_TOP_MID, -72, 134);
     lv_label_set_text(lv_label_create(pair_button), "On Network");
 #ifdef CONFIG_ESP_RMAKER_ENABLE_PROV_LOCAL_CTRL
-    lv_obj_t *ble = lv_button_create(page);
+    ble = lv_button_create(page);
     lv_obj_align(ble, LV_ALIGN_TOP_MID, 77, 134);
     lv_label_set_text(lv_label_create(ble), "Pair BLE");
     lv_obj_add_event_cb(ble, request_ble, LV_EVENT_CLICKED, NULL);
@@ -144,12 +200,15 @@ void dashboard_create(lv_obj_t *page)
 #else
     lv_obj_set_hidden(pair_button, true);
 #endif
-    lv_obj_add_state(pair_button, LV_STATE_DISABLED);
+    refresh_cloud(NULL);
+    lv_timer_create(refresh_cloud, 1000, NULL);
 }
 
 static esp_err_t write_setting(const esp_rmaker_device_t *dev, const esp_rmaker_param_t *param,
                                esp_rmaker_param_val_t value, void *data, esp_rmaker_write_ctx_t *ctx)
 {
+    if (ctx && ctx->src == ESP_RMAKER_REQ_SRC_CLOUD)
+        last_command_sec = (unsigned)(esp_timer_get_time() / 1000000);
     if (param == city && value.type == RMAKER_VAL_TYPE_STRING && value.val.s) {
         char query[CITY_QUERY_BYTES] = {0};
         size_t n = strlcpy(query, value.val.s, sizeof(query));
@@ -248,15 +307,12 @@ void dashboard_start(void)
         return;
     }
     ESP_LOGE("dashboard", "RainMaker initialization failed");
-    bsp_display_lock(0);
-    lv_label_set_text(status, "RainMaker unavailable");
-    bsp_display_unlock();
+    failed = true;
 }
 
 void dashboard_poll(void)
 {
     if (!started) return;
-    static int online = -1;
     static int64_t next_health;
     bool connected = esp_rmaker_is_mqtt_connected();
     if (esp_timer_get_time() >= next_health) {
@@ -265,19 +321,15 @@ void dashboard_poll(void)
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
         next_health = esp_timer_get_time() + 60000000;
     }
-    if (online != connected) {
-        online = connected;
-        ESP_LOGI("dashboard", "RainMaker %s", connected ? "online" : "offline");
+#ifndef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
+    static bool registered;
+    if (!registered && connected) {
+        registered = true;
         bsp_display_lock(0);
-        lv_label_set_text(status, connected ? "RainMaker online" : "RainMaker offline");
-#ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
-        if (connected) lv_obj_remove_state(pair_button, LV_STATE_DISABLED);
-        else lv_obj_add_state(pair_button, LV_STATE_DISABLED);
-#else
-        if (connected) lv_label_set_text(code, "Install the dashboard app");
-#endif
+        lv_label_set_text(code, "Install the dashboard app");
         bsp_display_unlock();
     }
+#endif
     static uint32_t seen;
     char query[CITY_QUERY_BYTES];
     bool requested = xQueueReceive(searches, query, 0) == pdTRUE;
