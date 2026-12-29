@@ -23,6 +23,9 @@ static esp_websocket_client_handle_t socket_handle;
 static atomic_bool online, configured, disconnected, forbidden, mute_reply;
 static int64_t last_activity;
 static char auth_header[3072];
+// The HTTP upgrade also needs room for the request line, host and WebSocket headers.
+_Static_assert(CONFIG_WS_BUFFER_SIZE >= sizeof(auth_header) + 512,
+               "Set CONFIG_WS_BUFFER_SIZE=4096 in sdkconfig for Google voice sign-in");
 static int64_t renew_at;
 
 static const char *field(cJSON *object, const char *name)
@@ -334,6 +337,7 @@ void voice_relay(void *unused)
         if (!announced) {
             retry = 1;
             announced = true;
+            ESP_LOGI("voice", "Realtime session ready");
             voice_link_status("Hi ESP / hold BOOT");
         }
         if (!voice_io.active) continue;

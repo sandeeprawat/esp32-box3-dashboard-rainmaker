@@ -6,6 +6,8 @@ The ESP32-S3-BOX-3 fetches Nasdaq-100 (`^NDX`) and Nifty 50 (`^NSEI`) directly f
 
 On Windows PowerShell, set `$env:PYTHONUTF8 = "1"` before building so the ESP-SR model packer can print its progress.
 
+If updating an existing `sdkconfig`, enable the 18 and 36 px Montserrat fonts in LVGL and set `CONFIG_WS_BUFFER_SIZE=4096`. ESP-IDF preserves existing settings over `sdkconfig.defaults`. The WebSocket upgrade request includes a Google ID token and can exceed the stock 1 KiB limit even though audio messages have a separate larger buffer.
+
 1. Activate ESP-IDF 5.4 or newer (for example, `. ~/esp/esp-idf-v5.4/export.sh`) and change to this directory. If `export.sh` says its Python virtual environment is missing because your default Python changed since installing ESP-IDF, set `IDF_PYTHON_ENV_PATH` to the existing environment under `~/.espressif/python_env/` first.
 2. Optionally configure voice as described below, then run `idf.py build`. To try it on the BOX-3, connect USB to the main unit (not the stand), then run `idf.py -p <serial-port> flash monitor`. Use a **full flash**, not `app-flash`: the app partition grew and the `model` partition contains WakeNet. NVS stays at the same offset. Flashing replaces the device's current application.
 3. Open Espressif's **ESP BLE Provisioning** app on your phone. Scan the QR code on the BOX-3 and choose your 2.4 GHz Wi-Fi network. If your app offers manual setup, select the displayed `PROV_...` device and enter the setup code shown on the BOX-3.
@@ -14,9 +16,11 @@ The QR code includes a one-time Bluetooth setup code, not your Wi-Fi password. P
 
 ## Widgets
 
-Tap **Markets** or **Weather**. Markets refresh every two minutes. To set or change the weather location, tap **Weather > Set location**, scan the QR code on a phone on the same trusted Wi-Fi, search for a city or enter coordinates, then tap **Save on device**. The phone must be able to reach the BOX-3 directly (not an isolated guest network). This second QR code opens a local HTTP page, not BLE provisioning. The link stops working after one save, five minutes, closing the overlay or leaving Weather. No app or reflash is required.
+Tap **Markets** or **Weather**. Markets refresh every two minutes. To set the weather location without a phone, tap **Weather > Search city**, type at least two letters, tap **Find**, then select a match by region and country. **Edit** changes the search; **Cancel** leaves the saved location alone. Only the BOX-3 needs internet access.
 
-The phone sends city searches to [Open-Meteo](https://open-meteo.com/). The device saves the selected coordinates and label in NVS and sends coordinates to Open-Meteo over HTTPS for current conditions every ten minutes. Temperature is Celsius, wind is km/h. Failed updates retain the last reading with a stale indicator.
+Alternatively, **Phone QR** opens a local HTTP page for city search or manual coordinates. Scan on a phone on the same trusted Wi-Fi with direct access to the BOX-3 and tap **Save on device**. The link stops working after one save, five minutes, closing the overlay or leaving Weather.
+
+City searches go to [Open-Meteo](https://open-meteo.com/). The device saves the selected coordinates and label in NVS and sends coordinates to Open-Meteo over HTTPS for current conditions every ten minutes. The weather symbol is drawn locally from the condition code and day/night flag. Temperature is Celsius, wind is km/h. Failed updates retain the last reading with a stale indicator.
 
 **Indoor** shows the BOX-3 sensor dock's AHT30 temperature and relative humidity, sampled about every ten seconds. No city or internet connection is required for indoor readings. The dock is optional: if the sensor is absent the widget says so and retries automatically. These readings stay on the device.
 

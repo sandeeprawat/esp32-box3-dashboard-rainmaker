@@ -1,11 +1,13 @@
 #include "location.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "cJSON.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -14,6 +16,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "nvs.h"
+#include "widgets.h"
 
 static portMUX_TYPE cache_lock = portMUX_INITIALIZER_UNLOCKED;
 static location_t cached;
@@ -121,13 +124,10 @@ static const char page[] =
     "}catch{el('save').disabled=false;msg.textContent='Check the device. If not saved, retry with a new QR code.'}}"
     "</script></html>";
 
-static bool valid_location(const location_t *loc)
+static bool valid_text(const char *text, size_t size)
 {
-    if (loc->lat_e6 < -90000000 || loc->lat_e6 > 90000000 ||
-        loc->lon_e6 < -180000000 || loc->lon_e6 > 180000000) return false;
-
-    const uint8_t *p = (const uint8_t *)loc->name;
-    const uint8_t *end = memchr(p, 0, sizeof(loc->name));
+    const uint8_t *p = (const uint8_t *)text;
+    const uint8_t *end = memchr(p, 0, size);
     if (!end) return false;
     while (p < end) {
         uint8_t c = *p++;
@@ -140,6 +140,66 @@ static bool valid_location(const location_t *loc)
         while (n--) if ((*p++ & 0xc0) != 0x80) return false;
     }
     return true;
+}
+
+static bool valid_location(const location_t *loc)
+{
+    return loc && loc->lat_e6 >= -90000000 && loc->lat_e6 <= 90000000 &&
+           loc->lon_e6 >= -180000000 && loc->lon_e6 <= 180000000 &&
+           valid_text(loc->name, sizeof(loc->name));
+}
+
+static void copy_field(const cJSON *item, const char *key, char *dst, size_t size)
+{
+    const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, key));
+    if (!value) return;
+    size_t n = strnlen(value, size - 1);
+    while (n && (value[n] & 0xc0) == 0x80) --n;
+    memcpy(dst, value, n);
+    dst[n] = 0;
+    if (!valid_text(dst, size)) dst[0] = 0;
+}
+
+int location_search(const char *query, city_match_t matches[CITY_MATCHES])
+{
+    if (!query || !*query || strlen(query) >= CITY_QUERY_BYTES) return -1;
+    static const char prefix[] = "https://geocoding-api.open-meteo.com/v1/search?count=3&language=en&name=";
+    char url[sizeof(prefix) + 3 * CITY_QUERY_BYTES];
+    memcpy(url, prefix, sizeof(prefix));
+    char *out = url + sizeof(prefix) - 1;
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)query; *p; ++p) {
+        *out++ = '%';
+        *out++ = hex[*p >> 4];
+        *out++ = hex[*p & 15];
+    }
+    *out = 0;
+    char *body = widget_fetch(url);
+    if (!body) return -1;
+    cJSON *root = cJSON_ParseWithOpts(body, NULL, true);
+    free(body);
+    const cJSON *results = cJSON_GetObjectItemCaseSensitive(root, "results");
+    int count = -1;
+    if (cJSON_IsObject(root) && !cJSON_GetObjectItemCaseSensitive(root, "error") &&
+        (!results || cJSON_IsArray(results))) {
+        count = 0;
+        for (const cJSON *item = results ? results->child : NULL; item; item = item->next) {
+            double lat = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(item, "latitude"));
+            double lon = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(item, "longitude"));
+            if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180)) continue;
+            city_match_t match = {.location = {.lat_e6 = lround(lat * 1e6), .lon_e6 = lround(lon * 1e6)}};
+            copy_field(item, "name", match.location.name, sizeof(match.location.name));
+            if (!match.location.name[0]) continue;
+            copy_field(item, "admin1", match.region, sizeof(match.region));
+            copy_field(item, "country_code", match.country, sizeof(match.country));
+            if (!match.country[0]) copy_field(item, "country", match.country, sizeof(match.country));
+            matches[count++] = match;
+            if (count == CITY_MATCHES) break;
+        }
+        if (!count && cJSON_GetArraySize(results)) count = -1;
+    }
+    cJSON_Delete(root);
+    return count;
 }
 
 void location_load(void)
@@ -214,6 +274,33 @@ static bool receive_location(httpd_req_t *req, location_t *loc)
     return valid_location(loc);
 }
 
+static esp_err_t save_location(const location_t *loc)
+{
+    if (!valid_location(loc)) return ESP_ERR_INVALID_ARG;
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("weather", NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_set_blob(handle, "location", loc, sizeof(*loc));
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    if (err != ESP_OK) return err;
+
+    portENTER_CRITICAL(&cache_lock);
+    cached = *loc;
+    available = true;
+    revision++;
+    portEXIT_CRITICAL(&cache_lock);
+    return ESP_OK;
+}
+
+esp_err_t location_save(const location_t *loc)
+{
+    pthread_mutex_lock(&lifecycle);
+    esp_err_t err = server ? ESP_ERR_INVALID_STATE : save_location(loc);
+    pthread_mutex_unlock(&lifecycle);
+    return err;
+}
+
 static esp_err_t handle_request(httpd_req_t *req)
 {
     if (!atomic_load(&active) || esp_timer_get_time() >= expires || strcmp(req->uri, path)) {
@@ -232,22 +319,10 @@ static esp_err_t handle_request(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid location");
     }
     if (esp_timer_get_time() >= expires || !atomic_load(&active)) return httpd_resp_send_404(req);
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open("weather", NVS_READWRITE, &handle);
-    if (err == ESP_OK) {
-        err = nvs_set_blob(handle, "location", &loc, sizeof(loc));
-        if (err == ESP_OK) err = nvs_commit(handle);
-        nvs_close(handle);
-    }
-    if (err != ESP_OK) return httpd_resp_send_500(req);
+    if (save_location(&loc) != ESP_OK) return httpd_resp_send_500(req);
 
     // esp_http_server dispatches these synchronous handlers serially.
     atomic_store(&active, false);
-    portENTER_CRITICAL(&cache_lock);
-    cached = loc;
-    available = true;
-    revision++;
-    portEXIT_CRITICAL(&cache_lock);
     return httpd_resp_sendstr(req, "Saved");
 }
 
