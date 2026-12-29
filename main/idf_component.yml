@@ -1,4 +1,6 @@
 dependencies:
+  espressif/esp_rainmaker: "^2.3.0"
+  espressif/network_provisioning: "^1.4.0"
   espressif/esp-box-3: "3.2.1"
   espressif/aht30: "^1.0.0"
   espressif/esp-sr: "^2.2"

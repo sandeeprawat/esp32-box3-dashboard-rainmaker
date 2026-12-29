@@ -364,6 +364,7 @@ esp_err_t location_setup(char *url, size_t size)
     if (len < 0 || (size_t)len >= size) goto done;
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.ctrl_port++;
     config.stack_size = 6144;
     config.max_open_sockets = 3;
     config.lru_purge_enable = true;

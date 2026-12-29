@@ -21,6 +21,7 @@ static char *inbound, *outbound, *http_body;
 static uint8_t *decoded;
 static esp_websocket_client_handle_t socket_handle;
 static atomic_bool online, configured, disconnected, forbidden, mute_reply;
+static atomic_bool session_limit;
 static int64_t last_activity;
 static char auth_header[3072];
 // The HTTP upgrade also needs room for the request line, host and WebSocket headers.
@@ -203,6 +204,7 @@ static void on_socket(void *context, esp_event_base_t base, int32_t id, void *pa
         }
         break;
     case WEBSOCKET_EVENT_ERROR:
+        if (part && part->error_handle.esp_ws_handshake_status_code == 429) session_limit = true;
         if (part && (part->error_handle.esp_ws_handshake_status_code == 401 ||
                      part->error_handle.esp_ws_handshake_status_code == 403)) forbidden = true;
         disconnected = true;
@@ -307,9 +309,10 @@ void voice_relay(void *unused)
             close_link();
             setup = cleared = announced = false;
             sent = 0;
-            retry_at = now + retry * SECOND;
+            bool busy = atomic_exchange(&session_limit, false);
+            retry_at = now + (busy ? 30 : retry) * SECOND;
             if (retry < 32) retry *= 2;
-            voice_link_status("Voice reconnecting");
+            voice_link_status(busy ? "Voice sessions full - retry in 30s" : "Voice reconnecting");
         }
         if (CONFIG_VOICE_IDLE_MINUTES && voice_io.paired && !voice_io.active && !voice_io.answering &&
             now - last_activity > CONFIG_VOICE_IDLE_MINUTES * 60 * SECOND) {

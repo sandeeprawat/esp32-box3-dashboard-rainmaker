@@ -58,6 +58,11 @@ void voice_status(voice_status_t *out)
     else if (voice_io.answering) strlcpy(out->text, "Thinking...", sizeof(out->text));
 }
 
+bool voice_volume(int percent)
+{
+    return output && percent >= 0 && percent <= 100 && esp_codec_dev_set_out_vol(output, percent) == ESP_OK;
+}
+
 static bool open_audio(void)
 {
     // Reuse the display's BSP I2C bus. Never retune the duplex clock for WakeNet.

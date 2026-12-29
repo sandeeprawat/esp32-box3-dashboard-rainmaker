@@ -1,4 +1,16 @@
-# BOX-3 market ticker, weather and voice
+# BOX-3 dashboard with ESP RainMaker
+
+## Connect an existing BOX-3 to RainMaker
+
+The dashboard reuses saved Wi-Fi. On an unclaimed board, first install the one-time registration image described below. **RainMaker online** indicates a cloud connection, not ownership by your account. Weather, markets and optional voice do not require a RainMaker login.
+
+1. Sign in to ESP RainMaker on a phone on the same local network. Use an app version with [on-network discovery](https://github.com/espressif/esp-rainmaker-android/blob/master/app/src/main/java/com/espressif/ui/activities/OnNetworkDiscoveryActivity.java). The network must allow mDNS and direct connections to TCP port 8080.
+2. On the BOX-3 tap **Cloud > Pair for 3 minutes**. In the app use **Discover Devices**, choose the BOX-3 and enter the proof of possession shown on its screen. Do not start BLE Wi-Fi provisioning. Tap **Stop pairing** to close the window early.
+3. After linking, use **Dashboard** from other networks. Change **Brightness** (5-100%), **Volume** (voice builds only), and the **Upper** and **Lower** market selections. **City** uses the first Open-Meteo search result; use the touchscreen for ambiguous names. Failed searches retain the saved location. **Indoor** shows the latest temperature and relative humidity from an attached AHT30 dock, reported at most once per minute.
+
+The cloud receives the city label, dashboard settings and indoor readings. Voice authentication and audio use the separate voice relay, not RainMaker. The device stores RainMaker credentials in `fctry` at `0x910000`. Keep local build settings, device images and backups private.
+
+## Markets
 
 The ESP32-S3-BOX-3 fetches Nasdaq-100 (`^NDX`) and Nifty 50 (`^NSEI`) directly from Yahoo Finance's public chart endpoint over HTTPS. No Mac service, Home Assistant instance, or market-data key is needed at runtime. Each index shows its name, latest price, and change from the previous official close, colored green when up and red when down, plus a small five-minute chart. During trading hours the chart shows today's session, labeled LIVE (delayed). When the market is closed, it shows the most recent session, labeled CLOSED with that session's date. Quotes can be delayed. The endpoint is unofficial and has no availability guarantee.
 
@@ -9,8 +21,15 @@ On Windows PowerShell, set `$env:PYTHONUTF8 = "1"` before building so the ESP-SR
 If updating an existing `sdkconfig`, enable the 18 and 36 px Montserrat fonts in LVGL and set `CONFIG_WS_BUFFER_SIZE=4096`. ESP-IDF preserves existing settings over `sdkconfig.defaults`. The WebSocket upgrade request includes a Google ID token and can exceed the stock 1 KiB limit even though audio messages have a separate larger buffer.
 
 1. Activate ESP-IDF 5.4 or newer (for example, `. ~/esp/esp-idf-v5.4/export.sh`) and change to this directory. If `export.sh` says its Python virtual environment is missing because your default Python changed since installing ESP-IDF, set `IDF_PYTHON_ENV_PATH` to the existing environment under `~/.espressif/python_env/` first.
-2. Optionally configure voice as described below, then run `idf.py build`. To try it on the BOX-3, connect USB to the main unit (not the stand), then run `idf.py -p <serial-port> flash monitor`. Use a **full flash**, not `app-flash`: the app partition grew and the `model` partition contains WakeNet. NVS stays at the same offset. Flashing replaces the device's current application.
-3. Open Espressif's **ESP BLE Provisioning** app on your phone. Scan the QR code on the BOX-3 and choose your 2.4 GHz Wi-Fi network. If your app offers manual setup, select the displayed `PROV_...` device and enter the setup code shown on the BOX-3.
+2. Optionally configure voice as described below, then run `idf.py build`. ESP RainMaker 2.3.2 won't initialize challenge-response when a certificate is missing. On a device without a certificate, also build the registration image using a separate config (PowerShell):
+
+   ```powershell
+   idf.py -B build\claim -D "SDKCONFIG=$PWD\build\claim.config" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.claim" build
+   ```
+
+   On a **new board**, connect USB to the main unit and flash the registration build with the same `-B` and `-D` options, replacing `build` at the end with `-p COM4 flash monitor`. Substitute your port. For an existing ticker with the same bootloader and WakeNet model, back up the original images and compare partition tables first. If only `fctry` was added, write just `build/claim/partition_table/partition-table.bin` at `0x8000` and `build/claim/box3_dashboard.bin` at `0x10000`. Never erase NVS (`0x9000`, size `0x6000`) to upgrade. To roll back, restore the saved table and app at those same two offsets.
+3. **Only if the Wi-Fi setup screen appears**, open Espressif's **ESP BLE Provisioning** app on your phone. Scan the QR code on the BOX-3 and choose your 2.4 GHz Wi-Fi network. If your app offers manual setup, select the displayed `PROV_...` device and enter the setup code shown on the BOX-3.
+4. Wait for **RainMaker online** on the registration build's Cloud tab. Exit the serial monitor, then run `idf.py -p COM4 app-flash` from the project root using the regular build. This keeps `fctry` intact. Subsequent updates only need the regular image if the layout and model haven't changed.
 
 The QR code includes a one-time Bluetooth setup code, not your Wi-Fi password. Provisioning is encrypted and requires the displayed code; Wi-Fi settings are saved in the device's flash, not in the project or firmware image. Long-press **Hold: Wi-Fi** to pair again. This changes Wi-Fi only, not the weather location or voice account.
 

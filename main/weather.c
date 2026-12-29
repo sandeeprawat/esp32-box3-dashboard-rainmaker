@@ -1,5 +1,6 @@
 #include "weather.h"
 #include "weather_icon.h"
+#include "dashboard.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -65,6 +66,7 @@ static void update_indoor(void)
         if (aht30_get_temperature_humidity_value(sensor, &temp, &humidity) == ESP_OK &&
             temp >= -50 && temp <= 150 && humidity >= 0 && humidity <= 100) {
             snprintf(text, sizeof(text), "Indoor  %.1f \xC2\xB0" "C    RH %.0f%%", temp, humidity);
+            dashboard_indoor(temp, humidity);
         } else {
             aht30_delete(sensor);
             sensor = NULL;
@@ -83,6 +85,7 @@ static void weather_worker(void *arg)
     location_t loc;
     bool saved = false, fresh = false;
     for (;;) {
+        dashboard_poll();
         bool picking = process_city();
         if (esp_timer_get_time() >= next_indoor) {
             update_indoor();

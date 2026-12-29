@@ -21,6 +21,7 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "market.h"
+#include "dashboard.h"
 #include "location.h"
 #include "weather.h"
 #include "widgets.h"
@@ -28,8 +29,8 @@
 #include "nvs_flash.h"
 #include "protocomm_ble.h"
 #include "protocomm_security.h"
-#include "wifi_provisioning/manager.h"
-#include "wifi_provisioning/scheme_ble.h"
+#include "network_provisioning/manager.h"
+#include "network_provisioning/scheme_ble.h"
 
 #define MAX_RESPONSE (96 * 1024)
 #define NETWORK_READY BIT0
@@ -38,6 +39,7 @@
 
 typedef struct {
     lv_obj_t *panel;
+    lv_obj_t *title;
     lv_obj_t *price;
     lv_obj_t *change;
     lv_obj_t *caption;
@@ -92,7 +94,7 @@ static market_panel_t create_panel(lv_obj_t *parent, int y, const char *name)
     lv_obj_set_style_text_color(panel, lv_color_hex(0xF5F7FF), 0);
 
     market_panel_t out = {.panel = panel};
-    lv_obj_t *title = lv_label_create(panel);
+    lv_obj_t *title = out.title = lv_label_create(panel);
     lv_label_set_text(title, name);
     lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
     lv_obj_set_pos(title, 10, 8);
@@ -260,8 +262,8 @@ static esp_err_t save_pairing_state(uint8_t paired)
 static bool has_pairing_state(void)
 {
     nvs_handle_t handle;
-    if (nvs_open("market_demo", NVS_READONLY, &handle) != ESP_OK) return false;
-    uint8_t paired = 0;
+    if (nvs_open("market_demo", NVS_READONLY, &handle) != ESP_OK) return true;
+    uint8_t paired = 1;
     nvs_get_u8(handle, "paired", &paired);
     nvs_close(handle);
     return paired == 1;
@@ -290,24 +292,24 @@ static void provisioning_event(void *arg, esp_event_base_t base, int32_t id, voi
         return;
     }
     switch (id) {
-    case WIFI_PROV_START:
+    case NETWORK_PROV_START:
         ESP_LOGI("setup", "Provisioning started");
         break;
-    case WIFI_PROV_CRED_RECV:
+    case NETWORK_PROV_WIFI_CRED_RECV:
         ESP_LOGI("setup", "Wi-Fi credentials received");
         break;
-    case WIFI_PROV_CRED_SUCCESS:
+    case NETWORK_PROV_WIFI_CRED_SUCCESS:
         ESP_LOGI("setup", "Wi-Fi connected; saving pairing");
         ESP_ERROR_CHECK_WITHOUT_ABORT(save_pairing_state(1));
         break;
-    case WIFI_PROV_CRED_FAIL: {
-        wifi_prov_sta_fail_reason_t *reason = data;
+    case NETWORK_PROV_WIFI_CRED_FAIL: {
+        network_prov_wifi_sta_fail_reason_t *reason = data;
         ESP_LOGE("setup", "Wi-Fi connection failed: %s",
-                 *reason == WIFI_PROV_STA_AUTH_ERROR ? "wrong password" : "network not found");
-        ESP_ERROR_CHECK_WITHOUT_ABORT(wifi_prov_mgr_reset_sm_state_on_failure());
+                 *reason == NETWORK_PROV_WIFI_STA_AUTH_ERROR ? "wrong password" : "network not found");
+        ESP_ERROR_CHECK_WITHOUT_ABORT(network_prov_mgr_reset_wifi_sm_state_on_failure());
         break;
     }
-    case WIFI_PROV_END:
+    case NETWORK_PROV_END:
         ESP_LOGI("setup", "Provisioning ended");
         break;
     default:
@@ -356,6 +358,7 @@ static struct {
 } widgets[] = {
     {.title = "Markets", .create = create_markets},
     {.title = "Weather", .create = weather_create},
+    {.title = "Cloud", .create = dashboard_create},
 };
 enum { WIDGET_COUNT = sizeof(widgets) / sizeof(widgets[0]) };
 
@@ -496,6 +499,7 @@ bool widget_online(void)
 
 static void market_task(void *arg)
 {
+    const market_t *displayed[2] = {&markets[0], &markets[1]};
     bool clock_started = false;
     bool clock_valid = false;
     for (;;) {
@@ -512,12 +516,23 @@ static void market_task(void *arg)
                 esp_wifi_set_ps(WIFI_PS_NONE);
                 voice_start();
 #endif
+                dashboard_start();
             }
         }
         for (int i = 0; i < 2; ++i) {
             series_t series;
-            bool ok = online && clock_valid && fetch_market(&markets[i], &series);
+            const market_t *market = dashboard_market(i);
+            bool ok = online && clock_valid && fetch_market(market, &series);
             bsp_display_lock(0);
+            if (strcmp(displayed[i]->symbol, market->symbol)) {
+                lv_label_set_text(panels[i].title, !strcmp(market->symbol, "^NDX") ? "NASDAQ-100" :
+                    !strcmp(market->symbol, "^NSEI") ? "NIFTY 50" : market->symbol);
+                lv_label_set_text(panels[i].price, "--");
+                lv_label_set_text(panels[i].change, "");
+                lv_chart_set_all_value(panels[i].chart, panels[i].series, LV_CHART_POINT_NONE);
+                panels[i].has_data = false;
+            }
+            displayed[i] = market;
             if (ok) {
                 update_panel(&panels[i], &series);
             } else {
@@ -529,7 +544,7 @@ static void market_task(void *arg)
         if (!online) esp_wifi_connect();
         for (int i = 0; i < (online && clock_valid ? 60 : 1); ++i) {
             vTaskDelay(pdMS_TO_TICKS(2000));
-            if (!widget_online()) break;
+            if (!widget_online() || displayed[0] != dashboard_market(0) || displayed[1] != dashboard_market(1)) break;
         }
     }
 }
@@ -571,36 +586,35 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    wifi_prov_mgr_config_t provisioning = {
-        .scheme = wifi_prov_scheme_ble,
-        .scheme_event_handler = WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM,
-        .wifi_prov_conn_cfg = {.wifi_conn_attempts = 3},
+    network_prov_mgr_config_t provisioning = {
+        .scheme = network_prov_scheme_ble,
+        .scheme_event_handler = NETWORK_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM,
+        .network_prov_wifi_conn_cfg = {.wifi_conn_attempts = 3},
     };
-    ESP_ERROR_CHECK(wifi_prov_mgr_init(provisioning));
+    ESP_ERROR_CHECK(network_prov_mgr_init(provisioning));
     bool provisioned = false;
-    ESP_ERROR_CHECK(wifi_prov_mgr_is_provisioned(&provisioned));
+    ESP_ERROR_CHECK(network_prov_mgr_is_wifi_provisioned(&provisioned));
     if (!provisioned || !has_pairing_state()) {
         xEventGroupSetBits(network, PROVISIONING);
-        if (provisioned) ESP_ERROR_CHECK(wifi_prov_mgr_reset_provisioning());
-        ESP_ERROR_CHECK(esp_event_handler_register(WIFI_PROV_EVENT, ESP_EVENT_ANY_ID, provisioning_event, NULL));
+        ESP_ERROR_CHECK(esp_event_handler_register(NETWORK_PROV_EVENT, ESP_EVENT_ANY_ID, provisioning_event, NULL));
         ESP_ERROR_CHECK(esp_event_handler_register(PROTOCOMM_TRANSPORT_BLE_EVENT, ESP_EVENT_ANY_ID, provisioning_event, NULL));
         ESP_ERROR_CHECK(esp_event_handler_register(PROTOCOMM_SECURITY_SESSION_EVENT, ESP_EVENT_ANY_ID, provisioning_event, NULL));
         uint8_t mac[6];
         ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, mac));
         char service_name[12];
         snprintf(service_name, sizeof(service_name), "PROV_%02X%02X%02X", mac[3], mac[4], mac[5]);
-        ESP_ERROR_CHECK(wifi_prov_mgr_start_provisioning(WIFI_PROV_SECURITY_1, setup_code, service_name, NULL));
+        ESP_ERROR_CHECK(network_prov_mgr_start_provisioning(NETWORK_PROV_SECURITY_1, setup_code, service_name, NULL));
         lv_obj_t *prior = lv_screen_active();
         lv_obj_t *pairing_screen = show_pairing_screen(service_name);
-        wifi_prov_mgr_wait();
-        wifi_prov_mgr_deinit();
+        network_prov_mgr_wait();
+        network_prov_mgr_deinit();
         xEventGroupClearBits(network, PROVISIONING);
         bsp_display_lock(0);
         lv_screen_load(prior);
         lv_obj_delete(pairing_screen);
         bsp_display_unlock();
     } else {
-        wifi_prov_mgr_deinit();
+        network_prov_mgr_deinit();
         ESP_ERROR_CHECK(esp_wifi_start());
     }
     memset(setup_code, 0, sizeof(setup_code));

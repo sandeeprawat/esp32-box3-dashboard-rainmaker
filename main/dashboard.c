@@ -1,0 +1,256 @@
+#include "dashboard.h"
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+#include "bsp/esp-bsp.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_random.h"
+#include "esp_rmaker_core.h"
+#include "esp_rmaker_mqtt.h"
+#include "esp_rmaker_on_network_chal_resp.h"
+#include "esp_rmaker_standard_types.h"
+#include "esp_timer.h"
+#include "location.h"
+#include "voice/voice.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+
+static esp_rmaker_param_t *brightness, *city, *ticker[2], *indoor;
+#ifdef CONFIG_VOICE_ENABLED
+static esp_rmaker_param_t *volume;
+#endif
+static atomic_bool started;
+#ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
+static atomic_bool cancel_pair;
+static bool pairing;
+#endif
+static atomic_int selection[2] = {0, 1};
+static QueueHandle_t searches;
+static lv_obj_t *status, *pair_button, *code;
+static const char *symbols[] = {"^NDX", "^NSEI", "^GSPC", "^DJI", "MSFT", "AAPL", "NVDA"};
+enum { SYMBOL_COUNT = sizeof(symbols) / sizeof(symbols[0]) };
+static market_t options[SYMBOL_COUNT];
+
+const market_t *dashboard_market(int slot)
+{
+    if (!started) return &markets[slot];
+    return &options[selection[slot]];
+}
+
+#ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
+static void pair_worker(void *arg)
+{
+    char pop[17];
+    snprintf(pop, sizeof(pop), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
+    esp_rmaker_on_network_chal_resp_config_t cfg = ESP_RMAKER_ON_NETWORK_CHAL_RESP_DEFAULT_CONFIG();
+    cfg.port = 8080;
+    cfg.pop = pop;
+    bool ok = esp_rmaker_on_network_chal_resp_start(&cfg) == ESP_OK;
+    bsp_display_lock(0);
+    if (ok) lv_label_set_text_fmt(code, "Proof of possession:\n%s", pop);
+    else lv_label_set_text(code, "Pairing unavailable");
+    bsp_display_unlock();
+    if (ok) {
+        for (int i = 0; i < 180 && !cancel_pair && esp_rmaker_is_mqtt_connected() &&
+             esp_rmaker_on_network_chal_resp_is_running(); ++i)
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        if (esp_rmaker_on_network_chal_resp_is_running()) esp_rmaker_on_network_chal_resp_stop();
+    }
+    bsp_display_lock(0);
+    if (ok) lv_label_set_text(code, "");
+    pairing = false;
+    lv_label_set_text(lv_obj_get_child(pair_button, 0), "Pair for 3 minutes");
+    bsp_display_unlock();
+    vTaskDelete(NULL);
+}
+
+static void toggle_pair(lv_event_t *event)
+{
+    if (pairing) {
+        cancel_pair = true;
+        return;
+    }
+    if (!started || !esp_rmaker_is_mqtt_connected()) return;
+    cancel_pair = false;
+    pairing = true;
+    if (xTaskCreate(pair_worker, "pair", 6144, NULL, 4, NULL) == pdPASS)
+        lv_label_set_text(lv_obj_get_child(pair_button, 0), "Stop pairing");
+    else {
+        pairing = false;
+        lv_label_set_text(code, "Not enough memory");
+    }
+}
+
+#endif
+
+void dashboard_create(lv_obj_t *page)
+{
+    status = lv_label_create(page);
+    lv_obj_set_style_text_font(status, &lv_font_montserrat_20, 0);
+    lv_label_set_text(status, "RainMaker: waiting");
+    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_t *hint = lv_label_create(page);
+#ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
+    lv_label_set_text(hint, "Pair on the same local network");
+#else
+    lv_label_set_text(hint, "Registration only - no pairing");
+#endif
+    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 44);
+    code = lv_label_create(page);
+    lv_obj_set_style_text_align(code, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(code, &lv_font_montserrat_18, 0);
+    lv_label_set_text(code, "");
+    lv_obj_align(code, LV_ALIGN_TOP_MID, 0, 70);
+    pair_button = lv_button_create(page);
+    lv_obj_align(pair_button, LV_ALIGN_TOP_MID, 0, 134);
+    lv_label_set_text(lv_label_create(pair_button), "Pair for 3 minutes");
+#ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
+    lv_obj_add_event_cb(pair_button, toggle_pair, LV_EVENT_CLICKED, NULL);
+#else
+    lv_obj_set_hidden(pair_button, true);
+#endif
+    lv_obj_add_state(pair_button, LV_STATE_DISABLED);
+}
+
+static esp_err_t write_setting(const esp_rmaker_device_t *dev, const esp_rmaker_param_t *param,
+                               esp_rmaker_param_val_t value, void *data, esp_rmaker_write_ctx_t *ctx)
+{
+    if (param == city && value.type == RMAKER_VAL_TYPE_STRING && value.val.s) {
+        char query[CITY_QUERY_BYTES] = {0};
+        size_t n = strlcpy(query, value.val.s, sizeof(query));
+        if (n < 2 || n >= sizeof(query)) return ESP_ERR_INVALID_ARG;
+        return xQueueOverwrite(searches, query) == pdPASS ? ESP_OK : ESP_FAIL;
+    }
+    if (param == ticker[0] || param == ticker[1]) {
+        if (value.type != RMAKER_VAL_TYPE_STRING || !value.val.s) return ESP_ERR_INVALID_ARG;
+        size_t i = 0;
+        while (i < SYMBOL_COUNT && strcmp(symbols[i], value.val.s)) ++i;
+        if (i == SYMBOL_COUNT) return ESP_ERR_INVALID_ARG;
+        selection[param == ticker[1]] = i;
+    } else {
+        if (value.type != RMAKER_VAL_TYPE_INTEGER || value.val.i < 0 || value.val.i > 100)
+            return ESP_ERR_INVALID_ARG;
+#ifdef CONFIG_VOICE_ENABLED
+        if (param == volume) {
+            if (!voice_volume(value.val.i)) return ESP_FAIL;
+        } else
+#endif
+        {
+            if (param != brightness || value.val.i < 5) return ESP_ERR_INVALID_ARG;
+            if (bsp_display_brightness_set(value.val.i) != ESP_OK) return ESP_FAIL;
+        }
+    }
+    if (ctx && ctx->src == ESP_RMAKER_REQ_SRC_INIT) return ESP_OK;
+    return esp_rmaker_param_update_and_report(param, value);
+}
+
+static esp_rmaker_param_t *slider(const char *name, const char *type, int initial, int min)
+{
+    esp_rmaker_param_t *p = esp_rmaker_param_create(name, type, esp_rmaker_int(initial),
+        PROP_FLAG_READ | PROP_FLAG_WRITE | PROP_FLAG_PERSIST);
+    if (!p || esp_rmaker_param_add_bounds(p, esp_rmaker_int(min), esp_rmaker_int(100), esp_rmaker_int(1)) != ESP_OK ||
+        esp_rmaker_param_add_ui_type(p, ESP_RMAKER_UI_SLIDER) != ESP_OK) return NULL;
+    return p;
+}
+
+static bool start_node(void)
+{
+    searches = xQueueCreate(1, CITY_QUERY_BYTES);
+    esp_rmaker_config_t cfg = {.enable_time_sync = false};
+    esp_rmaker_node_t *node = esp_rmaker_node_init(&cfg, "BOX-3", "Dashboard");
+    if (!node || !searches) return false;
+    esp_rmaker_device_t *dev = esp_rmaker_device_create("Dashboard", ESP_RMAKER_DEVICE_OTHER, NULL);
+    if (!dev || esp_rmaker_device_add_cb(dev, write_setting, NULL) != ESP_OK) return false;
+    brightness = slider("Brightness", ESP_RMAKER_PARAM_BRIGHTNESS, 100, 5);
+    if (!brightness || esp_rmaker_device_add_param(dev, brightness) != ESP_OK ||
+        esp_rmaker_device_assign_primary_param(dev, brightness) != ESP_OK) return false;
+#ifdef CONFIG_VOICE_ENABLED
+    volume = slider("Volume", "box.volume", CONFIG_VOICE_VOLUME, 0);
+    if (!volume || esp_rmaker_device_add_param(dev, volume) != ESP_OK) return false;
+#endif
+    location_t loc;
+    city = esp_rmaker_param_create("City", "box.city", esp_rmaker_str(location_read(&loc) ? loc.name : ""),
+                                  PROP_FLAG_READ | PROP_FLAG_WRITE);
+    indoor = esp_rmaker_param_create("Indoor", "box.indoor", esp_rmaker_str("No reading"), PROP_FLAG_READ);
+    if (!city || !indoor || esp_rmaker_param_add_ui_type(city, ESP_RMAKER_UI_TEXT) != ESP_OK ||
+        esp_rmaker_device_add_param(dev, city) != ESP_OK || esp_rmaker_device_add_param(dev, indoor) != ESP_OK)
+        return false;
+    for (int i = 0; i < SYMBOL_COUNT; ++i) {
+        options[i] = markets[i == 1];
+        options[i].symbol = symbols[i];
+        options[i].encoded_symbol = i == 2 ? "%5EGSPC" : i == 3 ? "%5EDJI" :
+                                    i < 2 ? markets[i].encoded_symbol : symbols[i];
+    }
+    for (int i = 0; i < 2; ++i) {
+        ticker[i] = esp_rmaker_param_create(i ? "Lower" : "Upper", i ? "box.lower" : "box.upper",
+            esp_rmaker_str(symbols[i]), PROP_FLAG_READ | PROP_FLAG_WRITE | PROP_FLAG_PERSIST);
+        if (!ticker[i] || esp_rmaker_param_add_valid_str_list(ticker[i], symbols, SYMBOL_COUNT) != ESP_OK ||
+            esp_rmaker_param_add_ui_type(ticker[i], ESP_RMAKER_UI_DROPDOWN) != ESP_OK ||
+            esp_rmaker_device_add_param(dev, ticker[i]) != ESP_OK) return false;
+    }
+    return esp_rmaker_node_add_device(node, dev) == ESP_OK && esp_rmaker_start() == ESP_OK;
+}
+
+void dashboard_start(void)
+{
+    if (start_node()) {
+        started = true;
+        return;
+    }
+    ESP_LOGE("dashboard", "RainMaker initialization failed");
+    bsp_display_lock(0);
+    lv_label_set_text(status, "RainMaker unavailable");
+    bsp_display_unlock();
+}
+
+void dashboard_poll(void)
+{
+    if (!started) return;
+    static int online = -1;
+    static int64_t next_health;
+    bool connected = esp_rmaker_is_mqtt_connected();
+    if (esp_timer_get_time() >= next_health) {
+        ESP_LOGI("dashboard", "MQTT %s, internal free=%u, largest=%u", connected ? "connected" : "offline",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        next_health = esp_timer_get_time() + 60000000;
+    }
+    if (online != connected) {
+        online = connected;
+        ESP_LOGI("dashboard", "RainMaker %s", connected ? "online" : "offline");
+        bsp_display_lock(0);
+        lv_label_set_text(status, connected ? "RainMaker online" : "RainMaker offline");
+#ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
+        if (connected) lv_obj_remove_state(pair_button, LV_STATE_DISABLED);
+        else lv_obj_add_state(pair_button, LV_STATE_DISABLED);
+#else
+        if (connected) lv_label_set_text(code, "Install the dashboard app");
+#endif
+        bsp_display_unlock();
+    }
+    static uint32_t seen;
+    char query[CITY_QUERY_BYTES];
+    bool requested = xQueueReceive(searches, query, 0) == pdTRUE;
+    if (requested) {
+        city_match_t matches[CITY_MATCHES];
+        if (location_search(query, matches) > 0) ESP_ERROR_CHECK_WITHOUT_ABORT(location_save(&matches[0].location));
+    }
+    uint32_t revision = location_revision();
+    if (requested || revision != seen) {
+        location_t loc;
+        esp_rmaker_param_update_and_report(city, esp_rmaker_str(location_read(&loc) ? loc.name : ""));
+        seen = revision;
+    }
+}
+
+void dashboard_indoor(float temperature, float humidity)
+{
+    static int64_t next;
+    if (!started || !esp_rmaker_is_mqtt_connected() || esp_timer_get_time() < next) return;
+    char reading[40];
+    snprintf(reading, sizeof(reading), "%.1f C, %.0f%% RH", temperature, humidity);
+    if (esp_rmaker_param_update_and_report(indoor, esp_rmaker_str(reading)) == ESP_OK)
+        next = esp_timer_get_time() + 60000000;
+}
