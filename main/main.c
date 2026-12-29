@@ -11,6 +11,7 @@
 #include "esp_http_client.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_random.h"
@@ -36,6 +37,7 @@
 #define NETWORK_READY BIT0
 #define PROVISIONING BIT1
 #define TIME_READY BIT2
+#define BLE_ENDPOINTS_READY BIT3
 
 typedef struct {
     lv_obj_t *panel;
@@ -317,15 +319,27 @@ static void provisioning_event(void *arg, esp_event_base_t base, int32_t id, voi
     }
 }
 
-static lv_obj_t *show_pairing_screen(const char *service_name)
+static void finish_ble(lv_event_t *event)
+{
+    esp_restart();
+}
+
+static lv_obj_t *show_pairing_screen(const char *service_name, bool cloud)
 {
     bsp_display_lock(0);
     lv_obj_t *screen = lv_obj_create(NULL);
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(screen, lv_color_hex(0xFFFFFF), 0);
     lv_obj_t *title = lv_label_create(screen);
-    lv_label_set_text(title, "Set up Wi-Fi with ESP BLE Provisioning");
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 10);
+    lv_label_set_text(title, cloud ? "RainMaker BLE - 3 min" : "Set up Wi-Fi with ESP BLE Provisioning");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, cloud ? -38 : 0, 10);
+    if (cloud) {
+        lv_obj_t *done = lv_button_create(screen);
+        lv_obj_set_style_pad_all(done, 7, 0);
+        lv_label_set_text(lv_label_create(done), "Done");
+        lv_obj_align(done, LV_ALIGN_TOP_RIGHT, -4, 1);
+        lv_obj_add_event_cb(done, finish_ble, LV_EVENT_CLICKED, NULL);
+    }
     lv_obj_t *qr = lv_qrcode_create(screen);
     lv_qrcode_set_size(qr, 150);
     lv_obj_set_style_border_color(qr, lv_color_white(), 0);
@@ -344,6 +358,39 @@ static lv_obj_t *show_pairing_screen(const char *service_name)
     bsp_display_unlock();
     return screen;
 }
+
+#ifdef CONFIG_ESP_RMAKER_ENABLE_PROV_LOCAL_CTRL
+static void ble_initialized(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    xEventGroupSetBits(network, BLE_ENDPOINTS_READY);
+}
+
+static void ble_pair_task(void *arg)
+{
+    uint8_t mac[6];
+    char name[12];
+    network_prov_mgr_config_t config = {
+        .scheme = network_prov_scheme_ble,
+        .scheme_event_handler = NETWORK_PROV_EVENT_HANDLER_NONE,
+        .mode = NETWORK_PROV_MODE_SESSION_ONLY,
+    };
+    // RainMaker creates its endpoints on INIT. Wait for those handlers before starting BLE.
+    if (!dashboard_start_local() || esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK ||
+        esp_event_handler_register(NETWORK_PROV_EVENT, NETWORK_PROV_INIT, ble_initialized, NULL) != ESP_OK ||
+        network_prov_mgr_init(config) != ESP_OK ||
+        !(xEventGroupWaitBits(network, BLE_ENDPOINTS_READY, pdTRUE, pdTRUE, pdMS_TO_TICKS(5000)) & BLE_ENDPOINTS_READY)) {
+        ESP_LOGE("dashboard", "BLE initialization failed");
+        esp_restart();
+    }
+    snprintf(name, sizeof(name), "PROV_%02X%02X%02X", mac[3], mac[4], mac[5]);
+    if (network_prov_mgr_start_provisioning(NETWORK_PROV_SECURITY_1, setup_code, name, NULL) == ESP_OK) {
+        show_pairing_screen(name, true);
+        ESP_LOGI("dashboard", "RainMaker BLE pairing active, no Wi-Fi endpoints");
+        vTaskDelay(pdMS_TO_TICKS(180000));
+    }
+    esp_restart();
+}
+#endif
 
 static void create_markets(lv_obj_t *page)
 {
@@ -579,6 +626,13 @@ void app_main(void)
     network = xEventGroupCreate();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
+#ifdef CONFIG_ESP_RMAKER_ENABLE_PROV_LOCAL_CTRL
+    // Enter before station startup and before the normal BLE handler releases Bluetooth memory.
+    if (dashboard_ble_requested()) {
+        if (xTaskCreate(ble_pair_task, "ble_pair", 12288, NULL, 5, NULL) != pdPASS) esp_restart();
+        return;
+    }
+#endif
     esp_netif_create_default_wifi_sta();
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
@@ -605,7 +659,7 @@ void app_main(void)
         snprintf(service_name, sizeof(service_name), "PROV_%02X%02X%02X", mac[3], mac[4], mac[5]);
         ESP_ERROR_CHECK(network_prov_mgr_start_provisioning(NETWORK_PROV_SECURITY_1, setup_code, service_name, NULL));
         lv_obj_t *prior = lv_screen_active();
-        lv_obj_t *pairing_screen = show_pairing_screen(service_name);
+        lv_obj_t *pairing_screen = show_pairing_screen(service_name, false);
         network_prov_mgr_wait();
         network_prov_mgr_deinit();
         xEventGroupClearBits(network, PROVISIONING);

@@ -11,6 +11,8 @@
 #include "esp_rmaker_on_network_chal_resp.h"
 #include "esp_rmaker_standard_types.h"
 #include "esp_timer.h"
+#include "esp_attr.h"
+#include "esp_system.h"
 #include "location.h"
 #include "voice/voice.h"
 #include "freertos/FreeRTOS.h"
@@ -22,13 +24,34 @@ static esp_rmaker_param_t *brightness, *city, *ticker[2], *indoor;
 static esp_rmaker_param_t *volume;
 #endif
 static atomic_bool started;
+#if defined(CONFIG_ESP_RMAKER_ENABLE_PROV_LOCAL_CTRL) || defined(CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE)
+static bool pairing;
+#endif
 #ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
 static atomic_bool cancel_pair;
-static bool pairing;
 #endif
 static atomic_int selection[2] = {0, 1};
 static QueueHandle_t searches;
 static lv_obj_t *status, *pair_button, *code;
+// Only a software restart from the Cloud tab may enter the one-shot pairing boot.
+static RTC_NOINIT_ATTR uint32_t ble_request;
+#define BLE_REQUEST 0x424c4533U
+
+bool dashboard_ble_requested(void)
+{
+    bool requested = esp_reset_reason() == ESP_RST_SW && ble_request == BLE_REQUEST;
+    ble_request = 0;
+    return requested;
+}
+
+#ifdef CONFIG_ESP_RMAKER_ENABLE_PROV_LOCAL_CTRL
+static void request_ble(lv_event_t *event)
+{
+    if (!started || pairing) return;
+    ble_request = BLE_REQUEST;
+    esp_restart();
+}
+#endif
 static const char *symbols[] = {"^NDX", "^NSEI", "^GSPC", "^DJI", "MSFT", "AAPL", "NVDA"};
 enum { SYMBOL_COUNT = sizeof(symbols) / sizeof(symbols[0]) };
 static market_t options[SYMBOL_COUNT];
@@ -61,7 +84,7 @@ static void pair_worker(void *arg)
     bsp_display_lock(0);
     if (ok) lv_label_set_text(code, "");
     pairing = false;
-    lv_label_set_text(lv_obj_get_child(pair_button, 0), "Pair for 3 minutes");
+    lv_label_set_text(lv_obj_get_child(pair_button, 0), "On Network");
     bsp_display_unlock();
     vTaskDelete(NULL);
 }
@@ -93,7 +116,8 @@ void dashboard_create(lv_obj_t *page)
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 10);
     lv_obj_t *hint = lv_label_create(page);
 #ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
-    lv_label_set_text(hint, "Pair on the same local network");
+    lv_label_set_text(hint, "Pair for 3 min. BLE restarts the device.");
+    lv_obj_set_style_text_font(hint, &lv_font_montserrat_12, 0);
 #else
     lv_label_set_text(hint, "Registration only - no pairing");
 #endif
@@ -104,8 +128,14 @@ void dashboard_create(lv_obj_t *page)
     lv_label_set_text(code, "");
     lv_obj_align(code, LV_ALIGN_TOP_MID, 0, 70);
     pair_button = lv_button_create(page);
-    lv_obj_align(pair_button, LV_ALIGN_TOP_MID, 0, 134);
-    lv_label_set_text(lv_label_create(pair_button), "Pair for 3 minutes");
+    lv_obj_align(pair_button, LV_ALIGN_TOP_MID, -72, 134);
+    lv_label_set_text(lv_label_create(pair_button), "On Network");
+#ifdef CONFIG_ESP_RMAKER_ENABLE_PROV_LOCAL_CTRL
+    lv_obj_t *ble = lv_button_create(page);
+    lv_obj_align(ble, LV_ALIGN_TOP_MID, 77, 134);
+    lv_label_set_text(lv_label_create(ble), "Pair BLE");
+    lv_obj_add_event_cb(ble, request_ble, LV_EVENT_CLICKED, NULL);
+#endif
 #ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
     lv_obj_add_event_cb(pair_button, toggle_pair, LV_EVENT_CLICKED, NULL);
 #else
@@ -155,10 +185,10 @@ static esp_rmaker_param_t *slider(const char *name, const char *type, int initia
     return p;
 }
 
-static bool start_node(void)
+static bool start_node(bool local)
 {
     searches = xQueueCreate(1, CITY_QUERY_BYTES);
-    esp_rmaker_config_t cfg = {.enable_time_sync = false};
+    esp_rmaker_config_t cfg = {.enable_time_sync = false, .local_only = local};
     esp_rmaker_node_t *node = esp_rmaker_node_init(&cfg, "BOX-3", "Dashboard");
     if (!node || !searches) return false;
     esp_rmaker_device_t *dev = esp_rmaker_device_create("Dashboard", ESP_RMAKER_DEVICE_OTHER, NULL);
@@ -193,9 +223,14 @@ static bool start_node(void)
     return esp_rmaker_node_add_device(node, dev) == ESP_OK && esp_rmaker_start() == ESP_OK;
 }
 
+bool dashboard_start_local(void)
+{
+    return start_node(true);
+}
+
 void dashboard_start(void)
 {
-    if (start_node()) {
+    if (start_node(false)) {
         started = true;
         return;
     }
