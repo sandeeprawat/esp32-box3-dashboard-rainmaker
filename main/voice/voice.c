@@ -13,7 +13,8 @@
 
 voice_io_t voice_io;
 static portMUX_TYPE status_lock = portMUX_INITIALIZER_UNLOCKED;
-static char link_status[96];
+static voice_status_t link_status;
+static int64_t code_expires;
 static esp_codec_dev_handle_t input, output;
 static const esp_wn_iface_t *wake;
 static model_iface_data_t *detector;
@@ -24,20 +25,34 @@ static vad_handle_t vad;
 void voice_link_status(const char *text)
 {
     portENTER_CRITICAL(&status_lock);
-    strlcpy(link_status, text, sizeof(link_status));
+    strlcpy(link_status.text, text, sizeof(link_status.text));
+    link_status.user_code[0] = 0;
     portEXIT_CRITICAL(&status_lock);
 }
 
-void voice_status(char *out, size_t size)
+void voice_signin_code(const char *code, int64_t expires)
 {
-    if (!out || !size) return;
     portENTER_CRITICAL(&status_lock);
-    strlcpy(out, link_status, size);
+    strlcpy(link_status.text, "Tap for Google sign-in", sizeof(link_status.text));
+    strlcpy(link_status.user_code, code, sizeof(link_status.user_code));
+    code_expires = expires;
     portEXIT_CRITICAL(&status_lock);
+}
+
+void voice_status(voice_status_t *out)
+{
+    portENTER_CRITICAL(&status_lock);
+    *out = link_status;
+    int64_t expires = code_expires;
+    portEXIT_CRITICAL(&status_lock);
+    if (out->user_code[0] && esp_timer_get_time() >= expires) {
+        out->user_code[0] = 0;
+        strlcpy(out->text, "Sign-in code expired", sizeof(out->text));
+    }
     if (!voice_io.paired) return;
-    if (voice_io.active) strlcpy(out, voice_io.finished ? "Sending..." : "Listening...", size);
-    else if (voice_io.speaking) strlcpy(out, "Speaking", size);
-    else if (voice_io.answering) strlcpy(out, "Thinking...", size);
+    if (voice_io.active) strlcpy(out->text, voice_io.finished ? "Sending..." : "Listening...", sizeof(out->text));
+    else if (voice_io.speaking) strlcpy(out->text, "Speaking", sizeof(out->text));
+    else if (voice_io.answering) strlcpy(out->text, "Thinking...", sizeof(out->text));
 }
 
 static bool open_audio(void)

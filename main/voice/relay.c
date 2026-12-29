@@ -118,14 +118,13 @@ static bool authorize(void)
     const char *device = field(reply, "deviceCode");
     const char *pin = field(reply, "userCode");
     bool ok = false;
-    if (code == 200 && device && pin) {
-        char banner[96];
-        snprintf(banner, sizeof(banner), "google.com/device: %.32s", pin);
-        voice_link_status(banner);
+    if (code == 200 && device && *device && pin && *pin && strlen(pin) < VOICE_CODE_SIZE) {
         int delay = number(reply, "interval", 5);
         int64_t until = esp_timer_get_time() + SECOND * number(reply, "expiresIn", 900);
+        voice_signin_code(pin, until);
         while (esp_timer_get_time() < until && delay <= 90) {
             vTaskDelay(pdMS_TO_TICKS(delay * 1000));
+            if (esp_timer_get_time() >= until) break;
             cJSON *result;
             code = request("token", "deviceCode", device, &result);
             if (code == 200) ok = accept_credentials(result);
@@ -133,6 +132,7 @@ static bool authorize(void)
             cJSON_Delete(result);
             if (code && code != 202) break;
         }
+        voice_link_status(ok ? "Voice connecting..." : "Sign-in retrying...");
     }
     cJSON_Delete(reply);
     return ok;
