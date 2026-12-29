@@ -54,6 +54,7 @@ void voice_status(voice_status_t *out)
     }
     if (!voice_io.paired) return;
     if (voice_io.active) strlcpy(out->text, voice_io.finished ? "Sending..." : "Listening...", sizeof(out->text));
+    else if (voice_io.buffering) strlcpy(out->text, "Buffering...", sizeof(out->text));
     else if (voice_io.speaking) strlcpy(out->text, "Speaking", sizeof(out->text));
     else if (voice_io.answering) strlcpy(out->text, "Thinking...", sizeof(out->text));
 }
@@ -114,15 +115,40 @@ static bool detect_word(const int16_t *samples)
 
 static void speaker(void *unused)
 {
+    enum { START_MS = 320, REFILL_MS = 640 };
     pcm_frame_t block;
     while (true) {
         size_t bytes = xStreamBufferReceive(voice_io.playback, block, sizeof(block), pdMS_TO_TICKS(60));
-        if (!bytes) {
-            voice_io.speaking = false;
-        } else if (!voice_io.active && !voice_io.interrupt) {
-            voice_io.speaking = true;
-            esp_codec_dev_write(output, block, bytes);
+        if (voice_io.active || voice_io.interrupt) {
+            voice_io.speaking = voice_io.buffering = false;
+            continue;
         }
+        if (!bytes) {
+            if (voice_io.speaking && voice_io.answering) {
+                ESP_LOGW("voice", "Playback underrun; refilling");
+                voice_io.buffering = true;
+            }
+            if (!voice_io.answering) voice_io.buffering = false;
+            voice_io.speaking = false;
+            continue;
+        }
+        if (!voice_io.speaking) {
+            // Absorb bursty delivery in the existing PSRAM stream. Drain short completed replies immediately.
+            int target_ms = voice_io.buffering ? REFILL_MS : START_MS;
+            size_t target = sizeof(block) * target_ms / FRAME_MS;
+            int64_t until = esp_timer_get_time() + target_ms * 1000;
+            voice_io.buffering = true;
+            while (voice_io.answering && !voice_io.active && !voice_io.interrupt &&
+                   bytes + xStreamBufferBytesAvailable(voice_io.playback) < target &&
+                   esp_timer_get_time() < until) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            voice_io.buffering = false;
+            if (voice_io.active || voice_io.interrupt) continue;
+            voice_io.speaking = true;
+        }
+        if (esp_codec_dev_write(output, block, bytes) != ESP_OK)
+            ESP_LOGW("voice", "Speaker write failed");
     }
 }
 
@@ -151,7 +177,7 @@ static void microphone(void *unused)
             local[j++] = (raw[i + 1] + 2 * raw[i + 2]) / 3;
         }
         if (!recording) {
-            if (voice_io.speaking || voice_io.answering ||
+            if (voice_io.speaking || voice_io.buffering || voice_io.answering ||
                 xStreamBufferBytesAvailable(voice_io.playback)) cooldown = 14;
             if (!pressed && cooldown) {
                 --cooldown;

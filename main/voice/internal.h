@@ -11,7 +11,7 @@ typedef int16_t pcm_frame_t[PCM_SAMPLES];
 // Microphone publishes immutable frames until the relay returns ownership.
 typedef struct {
     pcm_frame_t *frames;
-    atomic_bool active, finished, interrupt, answering, speaking, paired;
+    atomic_bool active, finished, interrupt, answering, speaking, buffering, paired;
     atomic_int count;
     StreamBufferHandle_t playback;
 } voice_io_t;

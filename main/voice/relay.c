@@ -147,6 +147,9 @@ static bool authorize(void)
 
 static void dispatch(size_t length)
 {
+    static int64_t first_audio, last_audio;
+    static size_t audio_bytes;
+    static unsigned max_gap_ms;
     cJSON *event = cJSON_ParseWithLength(inbound, length);
     const char *kind = field(event, "type");
     if (!kind) goto done;
@@ -154,8 +157,12 @@ static void dispatch(size_t length)
         configured = true;
     } else if (!strcmp(kind, "response.done")) {
         voice_io.answering = false;
-        ESP_LOGI("voice", "Realtime response finished");
+        ESP_LOGI("voice", "Realtime response finished: %u ms audio, %u ms delivery, max gap %u ms",
+                 (unsigned)(audio_bytes / sizeof(pcm_frame_t) * FRAME_MS),
+                 (unsigned)((last_audio - first_audio) / 1000), max_gap_ms);
     } else if (!strcmp(kind, "response.created")) {
+        first_audio = last_audio = 0;
+        audio_bytes = max_gap_ms = 0;
         if (!voice_io.active && !mute_reply) voice_io.answering = true;
     } else if (!strcmp(kind, "error")) {
         const char *code = field(cJSON_GetObjectItem(event, "error"), "code");
@@ -168,6 +175,12 @@ static void dispatch(size_t length)
                                    (const unsigned char *)encoded, strlen(encoded))) {
             size_t offset = 0;
             size &= ~(size_t)1;
+            int64_t now = esp_timer_get_time();
+            if (!first_audio) first_audio = now;
+            unsigned gap = (unsigned)((now - (last_audio ? last_audio : now)) / 1000);
+            if (gap > max_gap_ms) max_gap_ms = gap;
+            last_audio = now;
+            audio_bytes += size;
             while (offset < size && !mute_reply && !voice_io.interrupt && !disconnected) {
                 offset += xStreamBufferSend(voice_io.playback, decoded + offset, size - offset,
                                             pdMS_TO_TICKS(80));

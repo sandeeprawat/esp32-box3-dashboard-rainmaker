@@ -59,6 +59,8 @@ The device stores the refresh token in NVS. Erase flash before transferring owne
 
 Say **Hi ESP**, then ask your question when **Listening** appears. ESP-SR runs locally on 16 kHz audio; only the triggered turn is sent at 24 kHz. Silence ends the turn, with a 12-second cap. Or hold **BOOT** to talk and release to send. Wake detection pauses during replies to avoid triggering on the speaker; use BOOT to interrupt. By default the realtime connection stays warm while voice is enabled. Set an idle timeout in menuconfig to trade reconnect latency for lower relay usage. An open session may incur backend charges.
 
+Playback queues up to 320 ms of audio before starting and up to 640 ms after a stall. **Buffering** means audio is arriving, not that the model is still thinking. Completed short responses play without waiting for the queue to fill. On existing builds, set `CONFIG_LWIP_TCP_SND_BUF_DEFAULT=28800`, `CONFIG_LWIP_TCP_WND_DEFAULT=57600` and `CONFIG_LWIP_TCP_RECVMBOX_SIZE=42` in `sdkconfig` as well as the WebSocket setting above. The original 5760-byte TCP window covers only about 90 ms of base64-encoded PCM.
+
 ### On-device checks
 
 After a full flash, verify both charts, change the weather location twice, reboot and check that it persists. Verify that an old QR link no longer saves. Check indoor readings with the sensor dock connected, then remove it and check that outdoor weather still works. With voice enabled, dismiss and reopen the Google QR, sign in, try a wake-word turn and a BOOT turn while navigating tabs, and repeat after a Wi-Fi interruption. Confirm the relay receives no idle microphone audio.
