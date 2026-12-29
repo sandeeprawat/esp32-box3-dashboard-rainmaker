@@ -1,11 +1,31 @@
-# BOX-3 market ticker
+# BOX-3 market ticker, weather and voice
 
 The ESP32-S3-BOX-3 fetches Nasdaq-100 (`^NDX`) and Nifty 50 (`^NSEI`) directly from Yahoo Finance's public chart endpoint over HTTPS. No Mac service, Home Assistant instance, or market-data key is needed at runtime. Each index shows its name, latest price, and change from the previous official close, colored green when up and red when down, plus a small five-minute chart. During trading hours the chart shows today's session, labeled LIVE (delayed). When the market is closed, it shows the most recent session, labeled CLOSED with that session's date. Quotes can be delayed. The endpoint is unofficial and has no availability guarantee.
 
 ## Build and configure
 
+On Windows PowerShell, set `$env:PYTHONUTF8 = "1"` before building so the ESP-SR model packer can print its progress.
+
 1. Activate ESP-IDF 5.4 or newer (for example, `. ~/esp/esp-idf-v5.4/export.sh`) and change to this directory. If `export.sh` says its Python virtual environment is missing because your default Python changed since installing ESP-IDF, set `IDF_PYTHON_ENV_PATH` to the existing environment under `~/.espressif/python_env/` first.
-2. Run `idf.py build`. To try it on the BOX-3, connect USB to the main unit (not the stand), then run `idf.py -p <serial-port> flash monitor`. Flashing replaces the device's current application.
+2. Optionally configure voice as described below, then run `idf.py build`. To try it on the BOX-3, connect USB to the main unit (not the stand), then run `idf.py -p <serial-port> flash monitor`. Use a **full flash**, not `app-flash`: the app partition grew and the `model` partition contains WakeNet. NVS stays at the same offset. Flashing replaces the device's current application.
 3. Open Espressif's **ESP BLE Provisioning** app on your phone. Scan the QR code on the BOX-3 and choose your 2.4 GHz Wi-Fi network. If your app offers manual setup, select the displayed `PROV_...` device and enter the setup code shown on the BOX-3.
 
-The QR code includes a one-time Bluetooth setup code, not your Wi-Fi password. Provisioning is encrypted and requires the displayed code; Wi-Fi settings are saved in the device's flash, not in the project or firmware image. Hold **Hold here to change Wi-Fi** on the ticker screen to pair again. The device needs internet access and network time; it does not need the computer after flashing.
+The QR code includes a one-time Bluetooth setup code, not your Wi-Fi password. Provisioning is encrypted and requires the displayed code; Wi-Fi settings are saved in the device's flash, not in the project or firmware image. Long-press **Hold: Wi-Fi** to pair again. This changes Wi-Fi only, not the weather location or voice account.
+
+## Widgets
+
+Tap **Markets** or **Weather**. Markets refresh every two minutes. To set or change the weather location, tap **Weather > Set location**, scan the QR code on a phone on the same trusted Wi-Fi, search for a city or enter coordinates, then tap **Save on device**. The phone must be able to reach the BOX-3 directly (not an isolated guest network). This second QR code opens a local HTTP page, not BLE provisioning. The link stops working after one save, five minutes, closing the overlay or leaving Weather. No app or reflash is required.
+
+The phone sends city searches to [Open-Meteo](https://open-meteo.com/). The device saves the selected coordinates and label in NVS and sends coordinates to Open-Meteo over HTTPS for current conditions every ten minutes. Temperature is Celsius, wind is km/h. Failed updates retain the last reading with a stale indicator.
+
+To add a widget, register a title and page constructor in `widgets` in `main/main.c`. The constructor runs under the LVGL lock. Keep network I/O in a worker like `weather_worker`, use `widget_online()` to wait for Wi-Fi and time, and take the display lock only to update controls.
+
+## Optional realtime voice
+
+Run `idf.py menuconfig`, enable **Voice assistant on BOX-3**, and enter your compatible relay's HTTPS base URL without a trailing slash. Keep `sdkconfig` and configured binaries private. No Azure key or Google client secret goes on the board. The relay must support Google device sign-in (`POST /auth/google/device`, `/auth/google/token`, `/auth/google/refresh`) and bearer-authenticated `wss://<host>/realtime` with 24 kHz PCM audio. Sign in with an allowed account at `google.com/device` using the code on screen. The device stores the refresh token in NVS. Erase flash before transferring ownership; this also clears Wi-Fi and location.
+
+Say **Hi ESP**, then ask your question when **Listening** appears. ESP-SR runs locally on 16 kHz audio; only the triggered turn is sent at 24 kHz. Silence ends the turn, with a 12-second cap. Or hold **BOOT** to talk and release to send. Wake detection pauses during replies to avoid triggering on the speaker; use BOOT to interrupt. By default the realtime connection stays warm while voice is enabled. Set an idle timeout in menuconfig to trade reconnect latency for lower relay usage. An open session may incur backend charges.
+
+### On-device checks
+
+After a full flash, verify both charts, change the weather location twice, reboot and check that it persists. Verify that an old QR link no longer saves. With voice enabled, sign in, try a wake-word turn and a BOOT turn while navigating tabs, and repeat after a Wi-Fi interruption. Confirm the relay receives no idle microphone audio.
