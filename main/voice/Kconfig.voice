@@ -1,0 +1,22 @@
+menuconfig VOICE_ENABLED
+    bool "Voice assistant on BOX-3"
+    default n
+    help
+        Enables local Hi ESP recognition and hold-to-talk on BOOT.
+        Requires the WakeNet Hi ESP model in the model partition.
+
+if VOICE_ENABLED
+config VOICE_RELAY_URL
+    string "HTTPS relay base URL (without a trailing slash)"
+    default ""
+
+config VOICE_VOLUME
+    int "Playback volume"
+    range 0 100
+    default 55
+
+config VOICE_IDLE_MINUTES
+    int "Disconnect after idle minutes (0 keeps the session warm)"
+    range 0 120
+    default 0
+endif
