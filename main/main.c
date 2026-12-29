@@ -483,6 +483,11 @@ static void show_widgets(void)
     bsp_display_unlock();
 }
 
+bool widget_has_ip(void)
+{
+    return network && (xEventGroupGetBits(network) & NETWORK_READY);
+}
+
 bool widget_online(void)
 {
     return network && (xEventGroupGetBits(network) & (NETWORK_READY | TIME_READY)) ==
@@ -538,7 +543,13 @@ void app_main(void)
     snprintf(setup_code, sizeof(setup_code), "%08lx%08lx",
              (unsigned long)secret[0], (unsigned long)secret[1]);
 
-    if (bsp_display_start() == NULL) return;
+    // A 100-row DMA buffer consumes 64 KB of internal RAM needed by network tasks.
+    const bsp_display_cfg_t display = {
+        .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
+        .buffer_size = BSP_LCD_H_RES * 20,
+        .flags.buff_dma = true,
+    };
+    if (bsp_display_start_with_config(&display) == NULL) return;
     bsp_display_backlight_on();
 
     esp_err_t nvs = nvs_flash_init();

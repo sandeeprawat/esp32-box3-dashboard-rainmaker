@@ -1,12 +1,14 @@
 #include "voice.h"
 #ifdef CONFIG_VOICE_ENABLED
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "internal.h"
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "freertos/task.h"
@@ -122,6 +124,7 @@ static bool authorize(void)
         int delay = number(reply, "interval", 5);
         int64_t until = esp_timer_get_time() + SECOND * number(reply, "expiresIn", 900);
         voice_signin_code(pin, until);
+        ESP_LOGI("voice", "Google device sign-in pending");
         while (esp_timer_get_time() < until && delay <= 90) {
             vTaskDelay(pdMS_TO_TICKS(delay * 1000));
             if (esp_timer_get_time() >= until) break;
@@ -269,7 +272,13 @@ void voice_relay(void *unused)
     outbound = heap_caps_malloc(6144, MALLOC_CAP_SPIRAM);
     http_body = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
     if (!inbound || !decoded || !outbound || !http_body) {
-        voice_link_status("Voice memory error");
+        voice_link_status("Voice: relay buffers unavailable");
+        ESP_LOGE("voice", "Relay allocation failed, largest PSRAM block: %u",
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        free(inbound);
+        free(decoded);
+        free(outbound);
+        free(http_body);
         vTaskDelete(NULL);
         return;
     }

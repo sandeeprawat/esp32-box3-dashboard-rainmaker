@@ -5,12 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include "bsp/esp-bsp.h"
+#include "aht30.h"
 #include "cJSON.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "location.h"
 #include "widgets.h"
 
-static lv_obj_t *page, *place, *temperature, *details, *source, *setup, *overlay;
+static lv_obj_t *page, *place, *temperature, *details, *source, *setup, *overlay, *indoor;
 static TaskHandle_t setup_task;
 static bool closing;
 
@@ -56,13 +59,44 @@ static bool forecast(const location_t *loc, char *summary, size_t size, char *in
     return ok;
 }
 
+static void update_indoor(void)
+{
+    // The BSP initializes the dock on the other I2C controller, not the touch bus.
+    static aht30_handle_t sensor;
+    i2c_master_bus_handle_t dock;
+    char text[64] = "Indoor: sensor dock not detected";
+    if (!sensor && i2c_master_get_bus_handle(1 - BSP_I2C_NUM, &dock) == ESP_OK &&
+        i2c_master_probe(dock, AHT30_I2C_ADDRESS, 50) == ESP_OK &&
+        aht30_create(dock, AHT30_I2C_ADDRESS, &sensor) == ESP_OK) {
+        ESP_LOGI("weather", "AHT30 sensor dock detected");
+    }
+    if (sensor) {
+        float temp, humidity;
+        if (aht30_get_temperature_humidity_value(sensor, &temp, &humidity) == ESP_OK &&
+            temp >= -50 && temp <= 150 && humidity >= 0 && humidity <= 100) {
+            snprintf(text, sizeof(text), "Indoor: %.1f C    Humidity %.0f%%", temp, humidity);
+        } else {
+            aht30_delete(sensor);
+            sensor = NULL;
+            strlcpy(text, "Indoor: sensor unavailable", sizeof(text));
+        }
+    }
+    bsp_display_lock(0);
+    if (strcmp(text, lv_label_get_text(indoor))) lv_label_set_text(indoor, text);
+    bsp_display_unlock();
+}
+
 static void weather_worker(void *arg)
 {
     uint32_t seen = UINT32_MAX;
-    int64_t next = 0;
+    int64_t next = 0, next_indoor = 0;
     location_t loc;
     bool saved = false, fresh = false;
     for (;;) {
+        if (esp_timer_get_time() >= next_indoor) {
+            update_indoor();
+            next_indoor = esp_timer_get_time() + 10000000;
+        }
         uint32_t revision = location_revision();
         if (revision != seen) {
             seen = revision;
@@ -122,7 +156,8 @@ static void setup_worker(void *arg)
 {
     char url[128];
     uint32_t start = location_revision();
-    bool ready = widget_online() && location_setup(url, sizeof(url));
+    esp_err_t result = location_setup(url, sizeof(url));
+    bool ready = result == ESP_OK;
     bsp_display_lock(0);
     if (ready && !lv_obj_has_flag(page, LV_OBJ_FLAG_HIDDEN)) {
         overlay = lv_obj_create(page);
@@ -139,7 +174,9 @@ static void setup_worker(void *arg)
         lv_obj_remove_flag(qr, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(overlay, cancel_setup, LV_EVENT_CLICKED, NULL);
     } else if (!ready) {
-        lv_label_set_text(source, "Setup unavailable - check Wi-Fi");
+        lv_label_set_text(source, result == ESP_ERR_WIFI_NOT_CONNECT ? "Waiting for a Wi-Fi address" :
+                          result == ESP_ERR_NO_MEM || result == ESP_ERR_HTTPD_TASK ?
+                          "Not enough memory for setup" : "Cannot start local setup server");
     }
     bsp_display_unlock();
     for (int i = 0; ready && i < 1500; ++i) {
@@ -147,7 +184,7 @@ static void setup_worker(void *arg)
         bsp_display_lock(0);
         bool stop = !overlay || closing || lv_obj_has_flag(page, LV_OBJ_FLAG_HIDDEN);
         bsp_display_unlock();
-        if (stop || location_revision() != start || !widget_online()) break;
+        if (stop || location_revision() != start || !widget_has_ip()) break;
     }
     if (ready) location_stop();
     bsp_display_lock(0);
@@ -172,10 +209,12 @@ void weather_create(lv_obj_t *parent)
     place = label(page, 4, "Local weather", &lv_font_montserrat_20);
     lv_obj_set_width(place, 306);
     lv_label_set_long_mode(place, LV_LABEL_LONG_DOT);
-    temperature = label(page, 32, "", &lv_font_montserrat_28);
+    temperature = label(page, 27, "", &lv_font_montserrat_28);
     lv_obj_set_style_text_color(temperature, lv_color_hex(0x62DBFF), 0);
-    details = label(page, 75, "", LV_FONT_DEFAULT);
-    source = label(page, 120, "Open-Meteo", &lv_font_montserrat_12);
+    details = label(page, 63, "", LV_FONT_DEFAULT);
+    source = label(page, 101, "Open-Meteo", &lv_font_montserrat_12);
+    indoor = label(page, 124, "Indoor: checking sensor dock", LV_FONT_DEFAULT);
+    lv_obj_set_style_text_color(indoor, lv_color_hex(0x62DBFF), 0);
     setup = lv_button_create(page);
     lv_obj_set_size(setup, 176, 36);
     lv_obj_align(setup, LV_ALIGN_BOTTOM_MID, 0, -4);

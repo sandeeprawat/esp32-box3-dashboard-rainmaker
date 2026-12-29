@@ -7,6 +7,8 @@
 #include <string.h>
 
 #include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -264,14 +266,16 @@ void location_stop(void)
     pthread_mutex_unlock(&lifecycle);
 }
 
-bool location_setup(char *url, size_t size)
+esp_err_t location_setup(char *url, size_t size)
 {
-    if (!url || !size) return false;
+    if (!url || !size) return ESP_ERR_INVALID_ARG;
     pthread_mutex_lock(&lifecycle);
-    bool ok = false;
+    esp_err_t err = ESP_FAIL;
     esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     esp_netif_ip_info_t ip;
-    if (!stop_locked() || !sta || !esp_netif_is_netif_up(sta) ||
+    if (!stop_locked()) goto done;
+    err = ESP_ERR_WIFI_NOT_CONNECT;
+    if (!sta || !esp_netif_is_netif_up(sta) ||
         esp_netif_get_ip_info(sta, &ip) != ESP_OK || !ip.ip.addr) goto done;
 
     uint8_t token[16];
@@ -281,6 +285,7 @@ bool location_setup(char *url, size_t size)
         snprintf(path + 1 + 2 * i, 3, "%02x", token[i]);
     }
     int len = snprintf(url, size, "http://" IPSTR "%s", IP2STR(&ip.ip), path);
+    err = ESP_ERR_INVALID_SIZE;
     if (len < 0 || (size_t)len >= size) goto done;
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -289,23 +294,30 @@ bool location_setup(char *url, size_t size)
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 3;
     config.send_wait_timeout = 3;
-    if (httpd_start(&server, &config) != ESP_OK) {
+    err = httpd_start(&server, &config);
+    if (err != ESP_OK) {
         server = NULL;
         goto done;
     }
     httpd_uri_t route = {.uri = path, .method = HTTP_GET, .handler = handle_request};
-    if (httpd_register_uri_handler(server, &route) == ESP_OK) {
+    err = httpd_register_uri_handler(server, &route);
+    if (err == ESP_OK) {
         route.method = HTTP_POST;
-        ok = httpd_register_uri_handler(server, &route) == ESP_OK;
+        err = httpd_register_uri_handler(server, &route);
     }
-    if (ok) {
+    if (err == ESP_OK) {
         expires = esp_timer_get_time() + 300000000LL;
         atomic_store(&active, true);
+        ESP_LOGI("weather", "Location setup ready");
     } else {
         stop_locked();
     }
 done:
-    if (!ok) url[0] = 0;
+    if (err != ESP_OK) {
+        url[0] = 0;
+        ESP_LOGW("weather", "Setup failed: %s, largest internal block: %u", esp_err_to_name(err),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
     pthread_mutex_unlock(&lifecycle);
-    return ok;
+    return err;
 }

@@ -1,15 +1,18 @@
 #include "voice.h"
 #ifdef CONFIG_VOICE_ENABLED
+#include <stdlib.h>
 #include <string.h>
 #include "internal.h"
 #include "bsp/esp-box-3.h"
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vad.h"
 #include "esp_wn_models.h"
 #include "model_path.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 
 voice_io_t voice_io;
 static portMUX_TYPE status_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -206,15 +209,35 @@ void voice_start(void)
         return;
     }
     static StaticStreamBuffer_t control;
-    const size_t capacity = 2 * 1024 * 1024;
-    uint8_t *storage = heap_caps_malloc(capacity + 1, MALLOC_CAP_SPIRAM);
     voice_io.frames = heap_caps_malloc(MAX_FRAMES * sizeof(pcm_frame_t), MALLOC_CAP_SPIRAM);
-    if (storage) voice_io.playback = xStreamBufferCreateStatic(capacity + 1, 1, storage, &control);
-    if (!voice_io.frames || !voice_io.playback ||
-        xTaskCreatePinnedToCore(speaker, "voice_out", 4608, NULL, 11, NULL, 1) != pdPASS ||
-        xTaskCreatePinnedToCore(microphone, "voice_in", 10240, NULL, 12, NULL, 1) != pdPASS ||
-        xTaskCreatePinnedToCore(voice_relay, "voice_link", 12288, NULL, 6, NULL, 0) != pdPASS) {
-        voice_link_status("Voice memory error");
+    size_t capacity = 2 * 1024 * 1024;
+    uint8_t *storage = NULL;
+    while (voice_io.frames && capacity >= 256 * 1024) {
+        storage = heap_caps_malloc(capacity + 1, MALLOC_CAP_SPIRAM);
+        if (storage) break;
+        capacity /= 2;
     }
+    if (!storage) {
+        free(voice_io.frames);
+        voice_io.frames = NULL;
+        voice_link_status("Voice: audio buffer unavailable");
+        ESP_LOGE("voice", "Largest PSRAM block: %u", (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        return;
+    }
+    voice_io.playback = xStreamBufferCreateStatic(capacity + 1, 1, storage, &control);
+    // Audio workers never write flash. Keep the relay stack internal for NVS commits.
+    TaskHandle_t out_task = NULL, in_task = NULL;
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    if (xTaskCreatePinnedToCoreWithCaps(speaker, "voice_out", 4608, NULL, 11, &out_task, 1, caps) != pdPASS ||
+        xTaskCreatePinnedToCoreWithCaps(microphone, "voice_in", 10240, NULL, 12, &in_task, 1, caps) != pdPASS ||
+        xTaskCreatePinnedToCore(voice_relay, "voice_link", 12288, NULL, 6, NULL, 0) != pdPASS) {
+        const char *error = !out_task ? "Speaker task failed" : !in_task ? "Mic task failed" : "Relay task failed";
+        voice_link_status(error);
+        ESP_LOGE("voice", "%s, largest internal block: %u", error,
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        return;
+    }
+    ESP_LOGI("voice", "Audio tasks started, playback=%u, internal free=%u", (unsigned)capacity,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 #endif

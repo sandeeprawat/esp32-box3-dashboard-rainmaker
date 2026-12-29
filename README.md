@@ -18,6 +18,8 @@ Tap **Markets** or **Weather**. Markets refresh every two minutes. To set or cha
 
 The phone sends city searches to [Open-Meteo](https://open-meteo.com/). The device saves the selected coordinates and label in NVS and sends coordinates to Open-Meteo over HTTPS for current conditions every ten minutes. Temperature is Celsius, wind is km/h. Failed updates retain the last reading with a stale indicator.
 
+**Indoor** shows the BOX-3 sensor dock's AHT30 temperature and relative humidity, sampled about every ten seconds. No city or internet connection is required for indoor readings. The dock is optional: if the sensor is absent the widget says so and retries automatically. These readings stay on the device.
+
 To add a widget, register a title and page constructor in `widgets` in `main/main.c`. The constructor runs under the LVGL lock. Keep network I/O in a worker like `weather_worker`, use `widget_online()` to wait for Wi-Fi and time, and take the display lock only to update controls.
 
 ## Optional realtime voice
@@ -32,4 +34,6 @@ Say **Hi ESP**, then ask your question when **Listening** appears. ESP-SR runs l
 
 ### On-device checks
 
-After a full flash, verify both charts, change the weather location twice, reboot and check that it persists. Verify that an old QR link no longer saves. With voice enabled, sign in, try a wake-word turn and a BOOT turn while navigating tabs, and repeat after a Wi-Fi interruption. Confirm the relay receives no idle microphone audio.
+After a full flash, verify both charts, change the weather location twice, reboot and check that it persists. Verify that an old QR link no longer saves. Check indoor readings with the sensor dock connected, then remove it and check that outdoor weather still works. With voice enabled, dismiss and reopen the Google QR, sign in, try a wake-word turn and a BOOT turn while navigating tabs, and repeat after a Wi-Fi interruption. Confirm the relay receives no idle microphone audio.
+
+The display uses a 20-row DMA buffer rather than the BSP's 100-row default to leave internal memory for Wi-Fi, the setup server and the voice relay. The microphone and speaker stacks live in PSRAM; tasks that write NVS keep internal stacks. If setup fails, check the serial log for `weather` and `voice` diagnostics before changing Wi-Fi.
