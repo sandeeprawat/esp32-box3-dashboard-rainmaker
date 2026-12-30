@@ -155,6 +155,7 @@ static void dispatch(size_t length)
     if (!kind) goto done;
     if (!strcmp(kind, "session.updated")) {
         configured = true;
+        voice_io.ready = true;
     } else if (!strcmp(kind, "response.done")) {
         voice_io.answering = false;
         ESP_LOGI("voice", "Realtime response finished: %u ms audio, %u ms delivery, max gap %u ms",
@@ -240,6 +241,8 @@ static bool transmit(const char *json)
 
 static void close_link(void)
 {
+    voice_io.ready = false;
+    voice_io.followup_seconds = 0;
     disconnected = true;
     if (socket_handle) esp_websocket_client_destroy(socket_handle);
     socket_handle = NULL;

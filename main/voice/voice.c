@@ -1,6 +1,7 @@
 #include "voice.h"
 #ifdef CONFIG_VOICE_ENABLED
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include "internal.h"
 #include "bsp/esp-box-3.h"
@@ -9,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vad.h"
+#include "esp_afe_sr_models.h"
 #include "esp_wn_models.h"
 #include "model_path.h"
 #include "freertos/task.h"
@@ -23,7 +25,14 @@ static const esp_wn_iface_t *wake;
 static model_iface_data_t *detector;
 static int16_t *window;
 static int window_size, used;
-static vad_handle_t vad;
+static const esp_afe_sr_iface_t *afe;
+static esp_afe_sr_data_t *frontend;
+static int16_t *feed_buffer;
+static int feed_samples;
+static atomic_bool reference_present;
+enum { PRE_ROLL = 16, FOLLOWUP_SECONDS = 10 };
+static pcm_frame_t *history;
+static atomic_uint capture_end_ms, interrupt_ms;
 
 void voice_link_status(const char *text)
 {
@@ -57,33 +66,13 @@ void voice_status(voice_status_t *out)
     else if (voice_io.buffering) strlcpy(out->text, "Buffering...", sizeof(out->text));
     else if (voice_io.speaking) strlcpy(out->text, "Speaking", sizeof(out->text));
     else if (voice_io.answering) strlcpy(out->text, "Thinking...", sizeof(out->text));
+    else if (voice_io.followup_seconds)
+        snprintf(out->text, sizeof(out->text), "Listening for follow-up (%ds)", (int)voice_io.followup_seconds);
 }
 
 bool voice_volume(int percent)
 {
     return output && percent >= 0 && percent <= 100 && esp_codec_dev_set_out_vol(output, percent) == ESP_OK;
-}
-
-static bool open_audio(void)
-{
-    // Reuse the display's BSP I2C bus. Never retune the duplex clock for WakeNet.
-    i2s_std_config_t bus = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(24000),
-        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
-        .gpio_cfg = {.din = BSP_I2S_DSIN, .dout = BSP_I2S_DOUT, .ws = BSP_I2S_LCLK,
-                     .bclk = BSP_I2S_SCLK, .mclk = BSP_I2S_MCLK},
-    };
-    bus.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_512;
-    if (bsp_audio_init(&bus) != ESP_OK) return false;
-    output = bsp_audio_codec_speaker_init();
-    input = bsp_audio_codec_microphone_init();
-    esp_codec_dev_sample_info_t spec = {
-        .sample_rate = 24000, .channel = 1, .bits_per_sample = 16, .mclk_multiple = 512,
-    };
-    return output && input && esp_codec_dev_open(output, &spec) == ESP_OK &&
-           esp_codec_dev_open(input, &spec) == ESP_OK &&
-           esp_codec_dev_set_in_gain(input, 27) == ESP_OK &&
-           esp_codec_dev_set_out_vol(output, CONFIG_VOICE_VOLUME) == ESP_OK;
 }
 
 static bool open_recognition(void)
@@ -97,9 +86,7 @@ static bool open_recognition(void)
     window_size = wake->get_samp_chunksize(detector);
     if (window_size <= 0) return false;
     window = heap_caps_aligned_alloc(16, window_size * sizeof(*window), MALLOC_CAP_8BIT);
-    // VAD smooths short gaps; the capture loop adds the remaining endpoint delay.
-    vad = vad_create_with_param(VAD_MODE_2, 16000, FRAME_MS, 100, 100);
-    return window && vad;
+    return window != NULL;
 }
 
 static bool detect_word(const int16_t *samples)
@@ -113,6 +100,95 @@ static bool detect_word(const int16_t *samples)
     return false;
 }
 
+static bool init_conversation(void)
+{
+    history = heap_caps_calloc(PRE_ROLL, sizeof(pcm_frame_t), MALLOC_CAP_SPIRAM);
+    if (!history) return false;
+    afe_config_t *cfg = afe_config_init("MR", NULL, AFE_TYPE_FD, AFE_MODE_LOW_COST);
+    if (!cfg) return false;
+    cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+    cfg->wakenet_init = false; // Keep the existing Hi ESP detector idle during conversation.
+    cfg->aec_init = true;
+    cfg->aec_mode = AEC_MODE_FD_LOW_COST;
+    cfg->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+    cfg->ns_init = cfg->agc_init = false;
+    cfg->vad_init = true;
+    cfg->vad_mode = VAD_MODE_2;
+    cfg->vad_min_speech_ms = 96;
+    cfg->vad_min_noise_ms = 96;
+    cfg->vad_delay_ms = 0;
+    cfg->vad_mute_playback = false;
+    afe = esp_afe_handle_from_config(cfg);
+    frontend = afe ? afe->create_from_config(cfg) : NULL;
+    afe_config_free(cfg);
+    if (!frontend || afe->get_feed_channel_num(frontend) != 2 || afe->get_samp_rate(frontend) != 16000)
+        return false;
+    feed_samples = afe->get_feed_chunksize(frontend);
+    if (feed_samples <= 0 || feed_samples % 2) return false;
+    feed_buffer = heap_caps_aligned_alloc(16, 2 * feed_samples * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    ESP_LOGI("voice", "AFE MR feed=%d fetch=%d", feed_samples, afe->get_fetch_chunksize(frontend));
+    return feed_buffer != NULL;
+}
+
+static void feed_audio(void *unused)
+{
+    int16_t pair[2 * PCM_SAMPLES];
+    int filled = 0, recent = 0;
+    while (true) {
+        if (esp_codec_dev_read(input, pair, sizeof(pair)) != ESP_OK) {
+            filled = recent = 0;
+            reference_present = false;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        // Resample both slots with the same phase, preserving interleaved MR order.
+        int peak = 0;
+        for (int i = 0; i < 2 * PCM_SAMPLES; i += 6) {
+            for (int ch = 0; ch < 2; ++ch) {
+                const int16_t *s = pair + i + ch;
+                feed_buffer[filled + ch] = (2 * s[0] + s[2]) / 3;
+                feed_buffer[filled + 2 + ch] = (s[2] + 2 * s[4]) / 3;
+            }
+            if (abs(pair[i + 1]) > peak) peak = abs(pair[i + 1]);
+            filled += 4;
+            if (filled == 2 * feed_samples) {
+                afe->feed(frontend, feed_buffer);
+                filled = 0;
+            }
+        }
+        if (!voice_io.speaking) recent = 0;
+        else if (peak >= 128) recent = 10;
+        else if (recent) --recent;
+        reference_present = recent > 0;
+    }
+}
+
+static bool read_clean_frame(int16_t *local, bool *speech)
+{
+    static afe_fetch_result_t *result;
+    static int offset;
+    int copied = 0, voiced = 0;
+    while (copied < 320) {
+        if (!result) {
+            result = afe->fetch(frontend);
+            offset = 0;
+            if (!result || result->ret_value == ESP_FAIL || !result->data || result->data_size < 2) {
+                result = NULL;
+                return false;
+            }
+        }
+        int left = result->data_size / sizeof(int16_t) - offset;
+        int take = left < 320 - copied ? left : 320 - copied;
+        memcpy(local + copied, result->data + offset, take * sizeof(int16_t));
+        if (result->vad_state == VAD_SPEECH) voiced += take;
+        copied += take;
+        offset += take;
+        if (take == left) result = NULL;
+    }
+    *speech = voiced >= 160;
+    return true;
+}
+
 static void speaker(void *unused)
 {
     enum { START_MS = 320, REFILL_MS = 640 };
@@ -121,6 +197,11 @@ static void speaker(void *unused)
         size_t bytes = xStreamBufferReceive(voice_io.playback, block, sizeof(block), pdMS_TO_TICKS(60));
         if (voice_io.active || voice_io.interrupt) {
             voice_io.speaking = voice_io.buffering = false;
+            if (interrupt_ms) {
+                unsigned start = atomic_exchange(&interrupt_ms, 0);
+                ESP_LOGI("voice", "Interrupt detection to playback discard: %u ms",
+                         (unsigned)(esp_timer_get_time() / 1000) - start);
+            }
             continue;
         }
         if (!bytes) {
@@ -147,61 +228,119 @@ static void speaker(void *unused)
             if (voice_io.active || voice_io.interrupt) continue;
             voice_io.speaking = true;
         }
-        if (esp_codec_dev_write(output, block, bytes) != ESP_OK)
+        if (esp_codec_dev_write(output, block, bytes) != ESP_OK) {
             ESP_LOGW("voice", "Speaker write failed");
+        } else if (capture_end_ms && !voice_io.active) {
+            unsigned end = atomic_exchange(&capture_end_ms, 0);
+            if (end) ESP_LOGI("voice", "Capture end to first speaker write: %u ms, internal free=%u",
+                              (unsigned)(esp_timer_get_time() / 1000) - end,
+                              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+    }
+}
+
+static void upsample(const int16_t *local, pcm_frame_t frame)
+{
+    for (int i = 0, j = 0; i < 320; i += 2) {
+        frame[j++] = local[i];
+        frame[j++] = (local[i] + local[i + 1]) / 2;
+        frame[j++] = local[i + 1];
     }
 }
 
 static void microphone(void *unused)
 {
-    pcm_frame_t raw;
     int16_t local[320];
     bool held = false, manual = false, recording = false;
     int frames = 0, quiet = 0, voiced = 0, cooldown = 0;
     int64_t stop_at = 0;
+    int64_t follow_until = 0, echo_until = 0, speech_after = 0;
+    int buffered = 0, next = 0, speech_run = 0;
+    bool heard_reply = false;
     while (true) {
-        if (esp_codec_dev_read(input, raw, sizeof(raw)) != ESP_OK) {
+        bool speech;
+        if (!read_clean_frame(local, &speech)) {
             if (recording) voice_io.finished = true;
-            recording = false;
+            recording = heard_reply = false;
+            follow_until = 0;
+            voice_io.followup_seconds = 0;
+            ESP_LOGW("voice", "AFE capture stalled");
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
         bool down = !gpio_get_level(GPIO_NUM_0);
         bool pressed = down && !held;
         held = down;
-        if (!recording && (voice_io.active || !voice_io.paired)) continue;
-
-        // 3:2 area resampling for the local detector only. Network PCM stays at 24 kHz.
-        for (int i = 0, j = 0; i < PCM_SAMPLES; i += 3) {
-            local[j++] = (2 * raw[i] + raw[i + 1]) / 3;
-            local[j++] = (raw[i + 1] + 2 * raw[i + 2]) / 3;
+        int64_t now = esp_timer_get_time();
+        bool playing = voice_io.speaking || voice_io.buffering || xStreamBufferBytesAvailable(voice_io.playback);
+        bool busy = playing || voice_io.answering;
+        if (playing) echo_until = now + 240000;
+        if (!voice_io.ready) {
+            heard_reply = false;
+            follow_until = 0;
+            voice_io.followup_seconds = 0;
         }
+        if (!recording && (voice_io.active || !voice_io.paired)) continue;
         if (!recording) {
-            if (voice_io.speaking || voice_io.buffering || voice_io.answering ||
-                xStreamBufferBytesAvailable(voice_io.playback)) cooldown = 14;
-            if (!pressed && cooldown) {
-                --cooldown;
-                continue;
+            if (voice_io.speaking && !heard_reply && voice_io.ready && history) {
+                heard_reply = true;
+                follow_until = 0;
+                speech_after = now + 400000;
+                buffered = speech_run = 0;
             }
-            if (!pressed && !detect_word(local)) continue;
+            if (heard_reply && !busy && now >= echo_until) {
+                heard_reply = false;
+                follow_until = now + FOLLOWUP_SECONDS * INT64_C(1000000);
+                buffered = speech_run = cooldown = 0;
+                ESP_LOGI("voice", "Follow-up window open");
+            }
+            bool follow = !busy && now < follow_until;
+            voice_io.followup_seconds = follow ? (int)((follow_until - now + 999999) / 1000000) : 0;
+            bool barge = heard_reply && voice_io.speaking && now >= speech_after && voice_io.ready;
+            bool automatic = !pressed && (follow || barge);
+            if (automatic) {
+                upsample(local, history[next]);
+                next = (next + 1) % PRE_ROLL;
+                if (buffered < PRE_ROLL) ++buffered;
+                speech_run = speech && (!barge || reference_present) ? speech_run + 1 : 0;
+                if (speech_run < (barge ? 5 : 2)) continue;
+            } else if (!pressed) {
+                if (busy || now < echo_until) continue;
+                if (cooldown) {
+                    --cooldown;
+                    continue;
+                }
+                if (!detect_word(local)) continue;
+            }
             // WakeNet9 Hi ESP faults in model_clean; discard only our partial input window.
             used = 0;
-            vad_reset_trigger(vad);
             manual = pressed;
             recording = true;
             frames = quiet = voiced = 0;
-            stop_at = esp_timer_get_time() + 12000000;
-            voice_io.count = 0;
+            if (automatic) {
+                for (int i = 0; i < buffered; ++i)
+                    memcpy(voice_io.frames[i], history[(next + PRE_ROLL - buffered + i) % PRE_ROLL], sizeof(pcm_frame_t));
+                frames = buffered;
+                voiced = 5;
+            }
+            heard_reply = false;
+            follow_until = 0;
+            voice_io.followup_seconds = 0;
+            stop_at = now + 12000000;
+            voice_io.count = frames;
             voice_io.finished = false;
-            voice_io.interrupt = pressed;
+            capture_end_ms = 0;
+            interrupt_ms = playing && (pressed || barge) ? (unsigned)(now / 1000) : 0;
+            voice_io.interrupt = pressed || barge;
             voice_io.active = true;
-            ESP_LOGI("voice", "Capture started by %s", manual ? "BOOT" : "WakeNet");
-            continue; // Never publish the trigger or any earlier microphone samples.
+            ESP_LOGI("voice", "Capture started by %s", manual ? "BOOT" : barge ? "barge-in" :
+                     follow ? "follow-up" : "WakeNet");
+            continue;
         }
 
         if (pressed) manual = true;
         if (!manual) {
-            if (vad_process(vad, local, 16000, FRAME_MS) == VAD_SPEECH) {
+            if (speech) {
                 ++voiced;
                 quiet = 0;
             } else {
@@ -209,13 +348,14 @@ static void microphone(void *unused)
             }
         }
         if (!manual || down) {
-            memcpy(voice_io.frames[frames++], raw, sizeof(raw));
+            upsample(local, voice_io.frames[frames++]);
             if ((manual && frames >= 7) || voiced >= 5) voice_io.count = frames;
         }
-        bool end = manual ? !down : (voiced >= 5 ? quiet >= 25 : frames >= 175);
+        bool end = manual ? !down : (voiced >= 5 ? quiet >= 400 / FRAME_MS : frames >= 175);
         if (end || frames >= MAX_FRAMES || esp_timer_get_time() >= stop_at) {
             recording = false;
             cooldown = 10;
+            capture_end_ms = (unsigned)(esp_timer_get_time() / 1000);
             voice_io.finished = true;
         }
     }
@@ -236,8 +376,12 @@ void voice_start(void)
     }
     gpio_config_t key = {.mode = GPIO_MODE_INPUT, .pin_bit_mask = 1ULL << GPIO_NUM_0,
                          .pull_up_en = GPIO_PULLUP_ENABLE};
-    if (gpio_config(&key) != ESP_OK || !open_audio()) {
+    if (gpio_config(&key) != ESP_OK || !voice_open_audio(&input, &output)) {
         voice_link_status("Voice hardware error");
+        return;
+    }
+    if (!init_conversation()) {
+        voice_link_status("Voice AFE unavailable");
         return;
     }
     static StaticStreamBuffer_t control;
@@ -258,12 +402,14 @@ void voice_start(void)
     }
     voice_io.playback = xStreamBufferCreateStatic(capacity + 1, 1, storage, &control);
     // Audio workers never write flash. Keep the relay stack internal for NVS commits.
-    TaskHandle_t out_task = NULL, in_task = NULL;
+    TaskHandle_t out_task = NULL, in_task = NULL, feed_task = NULL;
     const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     if (xTaskCreatePinnedToCoreWithCaps(speaker, "voice_out", 4608, NULL, 11, &out_task, 1, caps) != pdPASS ||
-        xTaskCreatePinnedToCoreWithCaps(microphone, "voice_in", 10240, NULL, 12, &in_task, 1, caps) != pdPASS ||
+        xTaskCreatePinnedToCoreWithCaps(feed_audio, "voice_feed", 8192, NULL, 13, &feed_task, 1, caps) != pdPASS ||
+        xTaskCreatePinnedToCoreWithCaps(microphone, "voice_in", 16384, NULL, 12, &in_task, 1, caps) != pdPASS ||
         xTaskCreatePinnedToCore(voice_relay, "voice_link", 12288, NULL, 6, NULL, 0) != pdPASS) {
-        const char *error = !out_task ? "Speaker task failed" : !in_task ? "Mic task failed" : "Relay task failed";
+        const char *error = !out_task ? "Speaker task failed" : !feed_task ? "AFE feed task failed" :
+                            !in_task ? "Mic task failed" : "Relay task failed";
         voice_link_status(error);
         ESP_LOGE("voice", "%s, largest internal block: %u", error,
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
