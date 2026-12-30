@@ -1,6 +1,8 @@
 # Name, Type, SubType, Offset, Size, Flags
-nvs,data,nvs,,0x6000,
-phy_init,data,phy,,0x1000,
-factory,app,factory,,0x600000,
-model,data,spiffs,,0x300000,
-fctry,data,nvs,,0x10000,
+nvs,data,nvs,0x9000,0x6000,
+phy_init,data,phy,0xf000,0x1000,
+ota_0,app,ota_0,0x10000,0x600000,
+model,data,spiffs,0x610000,0x300000,
+fctry,data,nvs,0x910000,0x10000,
+ota_1,app,ota_1,0x920000,0x600000,
+otadata,data,ota,0xf20000,0x2000,

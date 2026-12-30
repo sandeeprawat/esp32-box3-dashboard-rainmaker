@@ -22,7 +22,7 @@ The ESP32-S3-BOX-3 fetches Nasdaq-100 (`^NDX`) and Nifty 50 (`^NSEI`) directly f
 
 On Windows PowerShell, set `$env:PYTHONUTF8 = "1"` before building so the ESP-SR model packer can print its progress.
 
-If updating an existing `sdkconfig`, enable the 18 and 36 px Montserrat fonts in LVGL and set `CONFIG_WS_BUFFER_SIZE=4096`. ESP-IDF preserves existing settings over `sdkconfig.defaults`. The WebSocket upgrade request includes a Google ID token and can exceed the stock 1 KiB limit even though audio messages have a separate larger buffer.
+If updating an existing `sdkconfig`, enable `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, the 18 and 36 px Montserrat fonts in LVGL and set `CONFIG_WS_BUFFER_SIZE=4096`. ESP-IDF preserves existing settings over `sdkconfig.defaults`. The WebSocket upgrade request includes a Google ID token and can exceed the stock 1 KiB limit even though audio messages have a separate larger buffer.
 
 1. Activate ESP-IDF 5.4 or newer (for example, `. ~/esp/esp-idf-v5.4/export.sh`) and change to this directory. If `export.sh` says its Python virtual environment is missing because your default Python changed since installing ESP-IDF, set `IDF_PYTHON_ENV_PATH` to the existing environment under `~/.espressif/python_env/` first.
 2. Optionally configure voice as described below, then run `idf.py build`. ESP RainMaker 2.3.2 won't initialize challenge-response when a certificate is missing. On a device without a certificate, also build the registration image using a separate config (PowerShell):
@@ -31,11 +31,29 @@ If updating an existing `sdkconfig`, enable the 18 and 36 px Montserrat fonts in
    idf.py -B build\claim -D "SDKCONFIG=$PWD\build\claim.config" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.claim" build
    ```
 
-   On a **new board**, connect USB to the main unit and flash the registration build with the same `-B` and `-D` options, replacing `build` at the end with `-p COM4 flash monitor`. Substitute your port. For an existing ticker with the same bootloader and WakeNet model, back up the original images and compare partition tables first. If only `fctry` was added, write just `build/claim/partition_table/partition-table.bin` at `0x8000` and `build/claim/box3_dashboard.bin` at `0x10000`. Never erase NVS (`0x9000`, size `0x6000`) to upgrade. To roll back, restore the saved table and app at those same two offsets.
+   On a **new board**, connect USB to the main unit and flash the registration build with the same `-B` and `-D` options, replacing `build` at the end with `-p COM4 flash monitor`. Substitute your port. For an existing single-slot RainMaker board, skip registration and follow the migration below instead.
 3. **Only if the Wi-Fi setup screen appears**, open Espressif's **ESP BLE Provisioning** app on your phone. Scan the QR code on the BOX-3 and choose your 2.4 GHz Wi-Fi network. If your app offers manual setup, select the displayed `PROV_...` device and enter the setup code shown on the BOX-3.
-4. Wait for **RainMaker online** on the registration build's Cloud tab. Exit the serial monitor, then run `idf.py -p COM4 app-flash` from the project root using the regular build. This keeps `fctry` intact. Subsequent updates only need the regular image if the layout and model haven't changed.
+4. On a new board, wait for **RainMaker online** on the registration build's Cloud tab. Exit the serial monitor, then run `idf.py -p COM4 app-flash` from the project root using the regular build. This keeps `fctry` intact. Use RainMaker for subsequent app updates; `app-flash` always writes the first slot, which may not be active.
 
 The QR code includes a one-time Bluetooth setup code, not your Wi-Fi password. Provisioning is encrypted and requires the displayed code; Wi-Fi settings are saved in the device's flash, not in the project or firmware image. Long-press **Hold: Wi-Fi** to pair again. This changes Wi-Fi only, not the weather location or voice account.
+
+## RainMaker OTA and rollback
+
+**One-time USB migration** for an already claimed 16 MB BOX-3 with this project's original factory layout and unchanged WakeNet model. Use the regular build, not the claim image. In an ESP-IDF 5.4 shell with the serial monitor closed:
+
+```powershell
+idf.py reconfigure build
+python tools\migrate_ota.py
+python tools\migrate_ota.py --install COM4
+```
+
+The first Python command only checks the build. The install command saves the occupied flash region in `build/before-ota.bin`, checks the legacy table and model, then writes the rollback bootloader, table, slot A and blank OTA metadata. It verifies NVS, PHY, model and RainMaker `fctry` before reboot. Keep the backup private and move it outside `build` before cleaning. Never use `erase-flash` or rerun the migration on an OTA board. The USB install is the initial baseline, **not** an OTA with a fallback. Confirm Wi-Fi, RainMaker control, settings, voice sign-in and the Cloud firmware version before updating.
+
+**Subsequent updates:** Build from a new commit or specify a unique `PROJECT_VER` (e.g. `idf.py -D PROJECT_VER=1.0.1 reconfigure build`). Use the ESP RainMaker dashboard's OTA service with access to the target node. Upload **only** `build/box3_dashboard.bin` for project `box3_dashboard`, create an OTA job for that node and keep it powered and online. Keep the same model, partitions and compatible settings schema. Do not send a merged flash image, registration build or a build without rollback. RainMaker rejects the same firmware version and mismatched project names.
+
+The normal cloud node downloads via HTTPS into the inactive 6 MiB slot. The Cloud tab shows firmware version and update events. The bootloader rolls back if the new image resets before validation. RainMaker validates on MQTT connection, with a 90-second connection timeout. A separate 180-second deadline from app startup covers failures before RainMaker starts, including Wi-Fi and clock sync. Neither check requires a voice account or a working weather provider. Rollback changes the boot slot, not shared settings.
+
+To verify, deploy one new version and confirm it survives a second restart. On a test device, interrupt network access **after** the next update has downloaded but before its first MQTT connection. Restore connectivity after rollback, then confirm the previous version, RainMaker identity and saved settings. A network outage during validation can roll back an otherwise good build.
 
 ## Widgets
 

@@ -5,11 +5,14 @@
 #include <string.h>
 #include <time.h>
 #include "bsp/esp-bsp.h"
+#include "esp_app_desc.h"
+#include "esp_event.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_random.h"
 #include "esp_rmaker_core.h"
 #include "esp_rmaker_mqtt.h"
+#include "esp_rmaker_ota.h"
 #include "esp_rmaker_on_network_chal_resp.h"
 #include "esp_rmaker_standard_types.h"
 #include "esp_rmaker_time_sync.h"
@@ -28,6 +31,7 @@ static esp_rmaker_param_t *brightness, *city, *ticker[2], *indoor;
 static esp_rmaker_param_t *volume;
 #endif
 static atomic_bool started, failed;
+static atomic_int ota_event;
 static atomic_uint last_command_sec;
 static bool pairing;
 #ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
@@ -119,6 +123,25 @@ static void toggle_pair(lv_event_t *event)
 
 #endif
 
+static void on_ota(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    ota_event = id;
+}
+
+static const char *update_status(void)
+{
+    switch (atomic_load(&ota_event)) {
+    case RMAKER_OTA_EVENT_STARTING:
+    case RMAKER_OTA_EVENT_IN_PROGRESS: return "Updating";
+    case RMAKER_OTA_EVENT_SUCCESSFUL: return "Updated";
+    case RMAKER_OTA_EVENT_FAILED: return "Update failed";
+    case RMAKER_OTA_EVENT_REJECTED: return "Update rejected";
+    case RMAKER_OTA_EVENT_DELAYED: return "Update delayed";
+    case RMAKER_OTA_EVENT_REQ_FOR_REBOOT: return "Restart needed";
+    default: return NULL;
+    }
+}
+
 static void refresh_cloud(lv_timer_t *timer)
 {
     bool wifi = widget_has_ip();
@@ -134,10 +157,15 @@ static void refresh_cloud(lv_timer_t *timer)
         lv_obj_set_style_text_color(status, lv_color_hex(connected ? 0x2ED47A : 0xFFBF69), 0);
         ESP_LOGI("dashboard", "%s", state);
     }
-    const char *link = wifi ? "Wi-Fi connected" : "Wi-Fi disconnected";
+    const char *update = update_status();
+    char link[64];
+    snprintf(link, sizeof(link), "%s%s%s | FW %.16s", wifi ? "Wi-Fi on" : "Wi-Fi off",
+             update ? " | " : "", update ? update : "", esp_app_get_description()->version);
     if (strcmp(link, lv_label_get_text(wifi_status))) lv_label_set_text(wifi_status, link);
-    lv_obj_set_state(pair_button, LV_STATE_DISABLED, !connected && !pairing);
-    if (ble) lv_obj_set_state(ble, LV_STATE_DISABLED, !ready || pairing);
+    int event = ota_event;
+    bool updating = event == RMAKER_OTA_EVENT_STARTING || event == RMAKER_OTA_EVENT_IN_PROGRESS;
+    lv_obj_set_state(pair_button, LV_STATE_DISABLED, (!connected || updating) && !pairing);
+    if (ble) lv_obj_set_state(ble, LV_STATE_DISABLED, !ready || pairing || updating);
 #ifdef CONFIG_ESP_RMAKER_ON_NETWORK_CHAL_RESP_ENABLE
     if (error_until && esp_timer_get_time() >= error_until) {
         lv_label_set_text(code, "");
@@ -168,6 +196,10 @@ void dashboard_create(lv_obj_t *page)
     lv_label_set_text(status, "RainMaker: waiting");
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 4);
     wifi_status = lv_label_create(page);
+    lv_obj_set_style_text_font(wifi_status, &lv_font_montserrat_12, 0);
+    lv_obj_set_width(wifi_status, lv_pct(100));
+    lv_obj_set_style_text_align(wifi_status, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(wifi_status, LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
     lv_obj_align(wifi_status, LV_ALIGN_TOP_MID, 0, 31);
     remote_status = lv_label_create(page);
     lv_obj_set_style_text_align(remote_status, LV_TEXT_ALIGN_CENTER, 0);
@@ -292,6 +324,13 @@ static bool start_node(bool local)
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_rmaker_time_set_timezone("Asia/Kolkata"));
     }
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_rmaker_timezone_service_enable());
+    if (!local) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_event_handler_register(RMAKER_OTA_EVENT, ESP_EVENT_ANY_ID, on_ota, NULL));
+        if (esp_rmaker_ota_enable(NULL, OTA_USING_TOPICS) != ESP_OK) {
+            ESP_LOGE("dashboard", "RainMaker OTA initialization failed");
+            ota_event = RMAKER_OTA_EVENT_FAILED;
+        }
+    }
     return esp_rmaker_start() == ESP_OK;
 }
 

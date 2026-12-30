@@ -14,6 +14,8 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
+#include "esp_ota_ops.h"
+#include "esp_timer.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -596,8 +598,36 @@ static void market_task(void *arg)
     }
 }
 
+#ifndef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+#error "Enable CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE in sdkconfig and rebuild the bootloader"
+#endif
+
+static bool update_pending(void)
+{
+    esp_ota_img_states_t state;
+    return esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+           state == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+static void check_update_boot(void *arg)
+{
+    if (update_pending()) {
+        ESP_LOGE("ota", "Startup validation timed out; rebooting for rollback");
+        esp_restart();
+    }
+}
+
 void app_main(void)
 {
+    // RainMaker's own MQTT timeout starts only after display, NVS, Wi-Fi and SNTP startup.
+    if (update_pending()) {
+        esp_timer_handle_t guard;
+        const esp_timer_create_args_t args = {
+            .callback = check_update_boot, .name = "ota_boot", .skip_unhandled_events = true,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&args, &guard));
+        ESP_ERROR_CHECK(esp_timer_start_once(guard, 180 * UINT64_C(1000000)));
+    }
     uint32_t secret[2];
     bootloader_random_enable();
     esp_fill_random(secret, sizeof(secret));
