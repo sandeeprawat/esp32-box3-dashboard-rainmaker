@@ -1,4 +1,5 @@
 #include "weather.h"
+#include "purifier.h"
 #include "weather_icon.h"
 #include "dashboard.h"
 
@@ -86,6 +87,7 @@ static void weather_worker(void *arg)
     bool saved = false, fresh = false;
     for (;;) {
         dashboard_poll();
+        purifier_save_pending();
         bool picking = process_city();
         if (esp_timer_get_time() >= next_indoor) {
             update_indoor();

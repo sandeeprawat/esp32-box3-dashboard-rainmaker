@@ -405,11 +405,12 @@ static struct {
     const char *title;
     void (*create)(lv_obj_t *);
     lv_obj_t *page, *tab;
+    bool deferred;
 } widgets[] = {
     {.title = "Markets", .create = create_markets},
     {.title = "Weather", .create = weather_create},
     {.title = "Cloud", .create = dashboard_create},
-    {.title = "Purifier", .create = purifier_create},
+    {.title = "Purifier", .create = purifier_create, .deferred = true},
 };
 enum { WIDGET_COUNT = sizeof(widgets) / sizeof(widgets[0]) };
 
@@ -417,6 +418,10 @@ static void select_widget(lv_event_t *event)
 {
     for (int i = 0; i < WIDGET_COUNT; ++i) {
         bool active = event == NULL ? i == 0 : lv_event_get_target(event) == widgets[i].tab;
+        if (active && widgets[i].deferred) {
+            widgets[i].create(widgets[i].page);
+            widgets[i].deferred = false;
+        }
         lv_obj_set_flag(widgets[i].page, LV_OBJ_FLAG_HIDDEN, !active);
         lv_obj_set_style_text_color(widgets[i].tab, lv_color_hex(active ? 0x62DBFF : COLOR_FLAT), 0);
     }
@@ -503,7 +508,7 @@ static void show_widgets(void)
         lv_obj_remove_style_all(page);
         lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_size(page, 320, 192);
-        widgets[i].create(page);
+        if (!widgets[i].deferred) widgets[i].create(page);
         lv_obj_t *tab = widgets[i].tab = lv_label_create(screen);
         lv_obj_set_style_text_font(tab, &lv_font_montserrat_12, 0);
         lv_label_set_text(tab, widgets[i].title);

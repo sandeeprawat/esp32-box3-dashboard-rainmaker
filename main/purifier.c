@@ -5,10 +5,12 @@
 #include <string.h>
 #include "cJSON.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
@@ -29,6 +31,9 @@ static bool mi, editing_key;
 static char keys[2][65];
 static device_t saved[2];
 static QueueHandle_t replies;
+static portMUX_TYPE ip_lock = portMUX_INITIALIZER_UNLOCKED;
+static char pending_ip[2][16];
+static TaskHandle_t discovery;
 static device_t current, request;
 static bool busy;
 
@@ -388,24 +393,45 @@ static const char *query(device_t *d, int fd, char *buf)
     return NULL;
 }
 
-static void worker(void *unused)
+void purifier_save_pending(void)
 {
-    device_t result = request;
-    char *buf = heap_caps_malloc(PACKET, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    result.message = fd >= 0 && buf ? query(&result, fd, buf) : "Not enough resources";
-    if (fd >= 0) close(fd);
-    if (buf) mbedtls_platform_zeroize(buf, PACKET);
-    free(buf);
-    if (!result.message && request.power == READ) {
+    // Flash writes must run on an internal stack, not the PSRAM discovery task.
+    for (int i = 0; i < 2; ++i) {
+        char ip[sizeof(current.ip)];
+        portENTER_CRITICAL(&ip_lock);
+        memcpy(ip, pending_ip[i], sizeof(ip));
+        pending_ip[i][0] = 0;
+        portEXIT_CRITICAL(&ip_lock);
+        if (!ip[0]) continue;
         nvs_handle_t h;
         if (nvs_open("purifier", NVS_READWRITE, &h) == ESP_OK) {
-            if (nvs_set_str(h, mi ? "mi_ip" : "ip", result.ip) == ESP_OK) nvs_commit(h);
+            if (nvs_set_str(h, i ? "mi_ip" : "ip", ip) == ESP_OK) nvs_commit(h);
             nvs_close(h);
         }
     }
-    xQueueOverwrite(replies, &result);
-    vTaskDelete(NULL);
+}
+
+static void worker(void *unused)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        device_t result = request;
+        char *buf = heap_caps_malloc(PACKET, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        int fd = buf ? socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) : -1;
+        result.message = !buf ? "Packet buffer unavailable" :
+                         fd < 0 ? "No free socket. Retry" : query(&result, fd, buf);
+        if (fd >= 0) close(fd);
+        if (buf) mbedtls_platform_zeroize(buf, PACKET);
+        free(buf);
+        if (!result.message && request.power == READ) {
+            portENTER_CRITICAL(&ip_lock);
+            memcpy(pending_ip[mi], result.ip, sizeof(result.ip));
+            portEXIT_CRITICAL(&ip_lock);
+        }
+        ESP_LOGI("purifier", "%s query complete, stack free=%u", mi ? "Mi" : "Philips",
+                 (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        xQueueOverwrite(replies, &result);
+    }
 }
 
 static void lock_ui(bool locked)
@@ -421,7 +447,7 @@ static void lock_ui(bool locked)
 
 static void run(lv_event_t *event)
 {
-    if (busy || !replies) return;
+    if (busy || !discovery) return;
     lv_obj_t *target = lv_event_get_target(event);
     request = current;
     request.power = target == power ? !current.power : READ;
@@ -433,10 +459,7 @@ static void run(lv_event_t *event)
     }
     lock_ui(true);
     lv_label_set_text(status, target == find ? "Looking on Wi-Fi..." : "Checking purifier...");
-    if (xTaskCreate(worker, "purifier", 6144, NULL, 3, NULL) != pdPASS) {
-        lock_ui(false);
-        lv_label_set_text(status, "Not enough memory. Try again");
-    }
+    xTaskNotifyGive(discovery);
 }
 
 static void render(void)
@@ -474,7 +497,13 @@ static void select_device(lv_event_t *event)
 static void edit(lv_event_t *event)
 {
     if (lv_event_get_code(event) == LV_EVENT_CLICKED) {
-        if (busy || !lv_obj_is_hidden(keyboard)) return;
+        if (busy || keyboard) return;
+        keyboard = lv_keyboard_create(panel);
+        lv_keyboard_set_textarea(keyboard, address);
+        lv_obj_set_size(keyboard, 320, 140);
+        lv_obj_align(keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_add_event_cb(keyboard, edit, LV_EVENT_READY, NULL);
+        lv_obj_add_event_cb(keyboard, edit, LV_EVENT_CANCEL, NULL);
         editing_key = lv_event_get_target(event) == auth;
         lv_obj_set_y(address, 4);
         lv_obj_set_hidden(selector[0], true);
@@ -488,10 +517,12 @@ static void edit(lv_event_t *event)
             lv_textarea_set_placeholder_text(address, mi ? "Mi token (32 hex)" : "CoAP passphrase");
         }
         lv_keyboard_set_mode(keyboard, editing_key ? LV_KEYBOARD_MODE_TEXT_LOWER : LV_KEYBOARD_MODE_NUMBER);
-        lv_obj_set_hidden(keyboard, false);
         lv_obj_set_state(power, LV_STATE_DISABLED, true);
     } else {
         lv_obj_set_hidden(keyboard, true);
+        lv_keyboard_set_textarea(keyboard, NULL);
+        lv_obj_delete_async(keyboard);
+        keyboard = NULL;
         lv_obj_set_y(address, 49);
         lv_obj_set_hidden(selector[0], false);
         lv_obj_set_hidden(selector[1], false);
@@ -540,6 +571,9 @@ void purifier_create(lv_obj_t *page)
 {
     panel = page;
     replies = xQueueCreate(1, sizeof(device_t));
+    if (replies && xTaskCreateWithCaps(worker, "purifier", 8192, NULL, 3, &discovery,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+        discovery = NULL;
     nvs_handle_t h;
     if (nvs_open("purifier", NVS_READONLY, &h) == ESP_OK) {
         for (int i = 0; i < 2; ++i) {
@@ -569,15 +603,7 @@ void purifier_create(lv_obj_t *page)
     lv_obj_set_width(status, 310);
     lv_obj_set_style_text_align(status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 102);
-    lv_label_set_text(status, replies ? "Find on Wi-Fi or enter local IP" : "Purifier unavailable");
-    keyboard = lv_keyboard_create(page);
-    lv_keyboard_set_mode(keyboard, LV_KEYBOARD_MODE_NUMBER);
-    lv_keyboard_set_textarea(keyboard, address);
-    lv_obj_set_size(keyboard, 320, 140);
-    lv_obj_align(keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_add_event_cb(keyboard, edit, LV_EVENT_READY, NULL);
-    lv_obj_add_event_cb(keyboard, edit, LV_EVENT_CANCEL, NULL);
-    lv_obj_set_hidden(keyboard, true);
-    lock_ui(!replies);
-    if (replies) lv_timer_create(poll_purifier, 200, NULL);
+    lv_label_set_text(status, discovery ? "Find on Wi-Fi or enter local IP" : "Purifier unavailable");
+    lock_ui(!discovery);
+    if (discovery) lv_timer_create(poll_purifier, 200, NULL);
 }
