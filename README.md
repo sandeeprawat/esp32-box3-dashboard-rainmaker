@@ -57,6 +57,10 @@ To verify, deploy one new version and confirm it survives a second restart. On a
 
 ## Widgets
 
+**Purifier (experimental):** Select **Philips** (AC2958) or **Mi 3/3H**. Tap **Find** for local discovery or enter the device's IPv4 address on the same subnet. A discovery reply is only a candidate; some devices do not answer broadcasts. **Key** accepts the Philips local CoAP protocol passphrase or a 32-hex-digit Mi local device token, not your Wi-Fi or account password. Enter it on the BOX-3, then tap **Refresh**. Keys stay in RAM until reboot. Only confirmed addresses are saved, separately for each device.
+
+Power controls require a matching model and successful local status response. The widget reads back power after each change and shows PM2.5 when reported. It does not use RainMaker, a PC, or a cloud bridge for purifier control. Local protocol references: [Philips AC29xx](https://github.com/kongo09/philips-airpurifier-coap) and [Mi 3/3H](https://github.com/rytilahti/python-miio/blob/master/miio/integrations/zhimi/airpurifier/airpurifier_miot.py).
+
 Tap **Markets** or **Weather**. Markets refresh every two minutes. To set the weather location without a phone, tap **Weather > Search city**, type at least two letters, tap **Find**, then select a match by region and country. **Edit** changes the search; **Cancel** leaves the saved location alone. Only the BOX-3 needs internet access.
 
 Alternatively, **Phone QR** opens a local HTTP page for city search or manual coordinates. Scan on a phone on the same trusted Wi-Fi with direct access to the BOX-3 and tap **Save on device**. The link stops working after one save, five minutes, closing the overlay or leaving Weather.

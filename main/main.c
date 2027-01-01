@@ -25,6 +25,7 @@
 #include "lvgl.h"
 #include "market.h"
 #include "dashboard.h"
+#include "purifier.h"
 #include "location.h"
 #include "weather.h"
 #include "widgets.h"
@@ -408,6 +409,7 @@ static struct {
     {.title = "Markets", .create = create_markets},
     {.title = "Weather", .create = weather_create},
     {.title = "Cloud", .create = dashboard_create},
+    {.title = "Purifier", .create = purifier_create},
 };
 enum { WIDGET_COUNT = sizeof(widgets) / sizeof(widgets[0]) };
 
@@ -495,7 +497,7 @@ static void show_widgets(void)
     lv_obj_set_style_bg_color(screen, lv_color_hex(0x0B101D), 0);
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_text_color(screen, lv_color_hex(COLOR_FLAT), 0);
-    int width = 212 / WIDGET_COUNT;
+    int width = 224 / WIDGET_COUNT;
     for (int i = 0; i < WIDGET_COUNT; ++i) {
         lv_obj_t *page = widgets[i].page = lv_obj_create(screen);
         lv_obj_remove_style_all(page);
@@ -503,6 +505,7 @@ static void show_widgets(void)
         lv_obj_set_size(page, 320, 192);
         widgets[i].create(page);
         lv_obj_t *tab = widgets[i].tab = lv_label_create(screen);
+        lv_obj_set_style_text_font(tab, &lv_font_montserrat_12, 0);
         lv_label_set_text(tab, widgets[i].title);
         lv_obj_set_width(tab, width);
         lv_obj_set_style_text_align(tab, LV_TEXT_ALIGN_CENTER, 0);
