@@ -14,6 +14,8 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
+#include "lwip/etharp.h"
+#include "lwip/tcpip.h"
 #include "mbedtls/aes.h"
 #include "mbedtls/md5.h"
 #include "mbedtls/platform_util.h"
@@ -36,6 +38,8 @@ static char pending_ip[2][16];
 static TaskHandle_t discovery;
 static device_t current, request;
 static bool busy;
+static bool auto_find;
+static char philips_ip[16];
 
 static void hex(char *dst, const unsigned char *src, size_t n)
 {
@@ -124,15 +128,18 @@ static bool local_host(uint32_t addr, const esp_netif_ip_info_t *net)
 static int exchange_coap(int fd, const esp_netif_ip_info_t *net, struct sockaddr_in *peer,
                          const char *path, const char *body, char *buf)
 {
-    bool discovery = peer->sin_addr.s_addr == INADDR_BROADCAST;
+    bool broadcast = peer->sin_addr.s_addr == INADDR_BROADCAST ||
+                     peer->sin_addr.s_addr == (net->ip.addr | ~net->netmask.addr);
+    bool sync = !strcmp(path, "sync");
+    if (broadcast && body && !sync) return -1;
     unsigned char token[4];
     esp_fill_random(token, sizeof(token));
     unsigned char req[640] = {0x54, body ? 2 : 1};
     esp_fill_random(req + 2, 2);
     memcpy(req + 4, token, 4);
     int n = 8;
-    if (!body && !discovery) req[n++] = 0x60; // Observe=0
-    req[n++] = body || discovery ? 0xb3 : 0x53;
+    if (!body) req[n++] = 0x60; // Philips status requires Observe=0.
+    req[n++] = body ? 0xb3 : 0x53;
     memcpy(req+n, "sys\003dev", 7);
     n += 7;
     req[n++] = strlen(path);
@@ -145,13 +152,13 @@ static int exchange_coap(int fd, const esp_netif_ip_info_t *net, struct sockaddr
         n += strlen(body);
     }
     if (sendto(fd, req, n, 0, (struct sockaddr *)peer, sizeof(*peer)) != n) return -1;
-    int64_t until = esp_timer_get_time() + 2500000;
+    int64_t until = esp_timer_get_time() + (broadcast ? 1200000 : 2500000);
     while (esp_timer_get_time() < until) {
         struct sockaddr_in from;
         socklen_t size = sizeof(from);
         int got = recvfrom(fd, buf, PACKET-1, 0, (struct sockaddr *)&from, &size);
         if (got < 10 || from.sin_port != peer->sin_port || !local_host(from.sin_addr.s_addr, net) ||
-            (!discovery && peer->sin_addr.s_addr != from.sin_addr.s_addr) ||
+            (!broadcast && peer->sin_addr.s_addr != from.sin_addr.s_addr) ||
             (buf[0] & 0xcf) != 0x44 || (buf[1] & 0xe0) != 0x40 || memcmp(buf+4, token, 4)) continue;
         int pos = 8;
         while (pos < got && (unsigned char)buf[pos] != 0xff) {
@@ -171,20 +178,25 @@ static int exchange_coap(int fd, const esp_netif_ip_info_t *net, struct sockaddr
         int bytes = got-pos;
         memmove(buf, buf+pos, bytes);
         buf[bytes] = 0;
-        if (discovery && (bytes < 104 || strspn(buf, "0123456789ABCDEF") != bytes)) continue;
+        if (sync && (bytes != 8 || strspn(buf, "0123456789ABCDEFabcdef") != 8)) continue;
+        if (!body && (bytes < 104 || (bytes-72)%32 || strspn(buf, "0123456789ABCDEF") != (size_t)bytes)) continue;
         *peer = from;
         return bytes;
     }
     return -1;
 }
 
-static bool set_power(int fd, const esp_netif_ip_info_t *net, struct sockaddr_in *peer,
-                      char *buf, int on)
+static bool philips_sync(int fd, const esp_netif_ip_info_t *net, struct sockaddr_in *peer, char *buf)
 {
     char counter[9];
     snprintf(counter, sizeof(counter), "%08X", (unsigned)esp_random());
-    if (exchange_coap(fd, net, peer, "sync", counter, buf) != 8 ||
-        strspn(buf, "0123456789ABCDEFabcdef") != 8) return false;
+    return exchange_coap(fd, net, peer, "sync", counter, buf) == 8;
+}
+
+static bool set_power(int fd, const esp_netif_ip_info_t *net, struct sockaddr_in *peer,
+                      char *buf, int on)
+{
+    if (!philips_sync(fd, net, peer, buf)) return false;
     char body[512];
     snprintf(body, 9, "%08X", (unsigned)strtoul(buf, NULL, 16) + 1);
     unsigned char plain[192];
@@ -352,6 +364,65 @@ static const char *query_mi(device_t *d, int fd, struct sockaddr_in *peer, const
     return ok ? NULL : "Mi status not confirmed";
 }
 
+typedef struct {
+    uint32_t addr[6];
+    int count;
+} candidates_t;
+
+static void cached_philips(void *arg)
+{
+    // Philips DHCP vendor hints are only candidates, never authorization to send controls.
+    static const uint8_t vendors[][3] = {
+        {0x68,0x79,0xc4}, {0xb0,0xf8,0x93}, {0x04,0x78,0x63}, {0x84,0x9d,0xc2}, {0x80,0xa0,0x36},
+    };
+    candidates_t *list = arg;
+    for (int i = 0; i < ARP_TABLE_SIZE && list->count < 4; ++i) {
+        ip4_addr_t *ip;
+        struct netif *iface;
+        struct eth_addr *mac;
+        if (!etharp_get_entry(i, &ip, &iface, &mac)) continue;
+        for (int j = 0; j < sizeof(vendors)/sizeof(vendors[0]); ++j) {
+            if (!memcmp(mac->addr, vendors[j], 3)) {
+                list->addr[list->count++] = ip->addr;
+                break;
+            }
+        }
+    }
+}
+
+static const char *find_philips(device_t *d, int fd, const esp_netif_ip_info_t *net, char *buf)
+{
+    candidates_t list = {0};
+    struct in_addr saved_addr = {0};
+    if (inet_pton(AF_INET, philips_ip, &saved_addr) == 1 && local_host(saved_addr.s_addr, net))
+        list.addr[list.count++] = saved_addr.s_addr;
+    tcpip_callback_wait(cached_philips, &list);
+    int direct = list.count;
+    list.addr[list.count++] = net->ip.addr | ~net->netmask.addr;
+    list.addr[list.count++] = INADDR_BROADCAST;
+    bool incompatible = false;
+    for (int i = 0; i < list.count; ++i) {
+        if (i < direct && (!local_host(list.addr[i], net) || (i && list.addr[i] == saved_addr.s_addr))) continue;
+        struct sockaddr_in peer = {.sin_family = AF_INET, .sin_port = htons(5683)};
+        peer.sin_addr.s_addr = list.addr[i];
+        bool synced = philips_sync(fd, net, &peer, buf);
+        if (!synced && i < direct && list.addr[i] != saved_addr.s_addr) continue;
+        int len = exchange_coap(fd, net, &peer, "status", NULL, buf);
+        if (len < 0) continue;
+        if (!keys[0][0]) {
+            inet_ntop(AF_INET, &peer.sin_addr, d->ip, sizeof(d->ip));
+            return "Philips candidate. Set CoAP key";
+        }
+        if (!decode(buf, len) || !parse_status(d, buf+8)) {
+            incompatible = true;
+            continue;
+        }
+        inet_ntop(AF_INET, &peer.sin_addr, d->ip, sizeof(d->ip));
+        return NULL;
+    }
+    return incompatible ? "Check Philips model and key" : "No reply. Check Wi-Fi, then Find";
+}
+
 static const char *query(device_t *d, int fd, char *buf)
 {
     esp_netif_ip_info_t net;
@@ -374,11 +445,16 @@ static const char *query(device_t *d, int fd, char *buf)
         mbedtls_platform_zeroize(&session, sizeof(session));
         return message;
     }
+    if (discover) {
+        const char *message = find_philips(d, fd, &net, buf);
+        ESP_LOGI("purifier", "Philips discovery: %s", message ? message : "AC2958 verified");
+        return message;
+    }
     int desired = d->power;
     char previous[32];
     strlcpy(previous, d->model, sizeof(previous));
     int len = exchange_coap(fd, &net, &peer, "status", NULL, buf);
-    if (len < 0) return discover ? "Not found. Enter the purifier IP" : "No local CoAP reply";
+    if (len < 0) return "No reply. Tap Find to reconnect";
     inet_ntop(AF_INET, &peer.sin_addr, d->ip, sizeof(d->ip));
     if (!keys[0][0]) return "Set local CoAP passphrase";
     if (!decode(buf, len) || !parse_status(d, buf+8)) return "No verified Philips AC2958";
@@ -445,10 +521,10 @@ static void lock_ui(bool locked)
     lv_obj_set_state(power, LV_STATE_DISABLED, locked || current.message || !current.model[0]);
 }
 
-static void run(lv_event_t *event)
+static void start_query(lv_obj_t *target)
 {
     if (busy || !discovery) return;
-    lv_obj_t *target = lv_event_get_target(event);
+    if (!mi) auto_find = false;
     request = current;
     request.power = target == power ? !current.power : READ;
     strlcpy(request.ip, target == find ? "" : lv_textarea_get_text(address), sizeof(request.ip));
@@ -460,6 +536,11 @@ static void run(lv_event_t *event)
     lock_ui(true);
     lv_label_set_text(status, target == find ? "Looking on Wi-Fi..." : "Checking purifier...");
     xTaskNotifyGive(discovery);
+}
+
+static void run(lv_event_t *event)
+{
+    start_query(lv_event_get_target(event));
 }
 
 static void render(void)
@@ -480,7 +561,14 @@ static void render(void)
 
 static void poll_purifier(lv_timer_t *timer)
 {
-    if (busy && xQueueReceive(replies, &current, 0) == pdTRUE) render();
+    if (busy && xQueueReceive(replies, &current, 0) == pdTRUE) {
+        if (!mi && !current.message) strlcpy(philips_ip, current.ip, sizeof(philips_ip));
+        render();
+    }
+    if (auto_find && !busy && !mi && !keyboard && !lv_obj_is_hidden(panel) && widget_has_ip()) {
+        auto_find = false;
+        start_query(find);
+    }
 }
 
 static void select_device(lv_event_t *event)
@@ -536,6 +624,7 @@ static void edit(lv_event_t *event)
                     mbedtls_platform_zeroize(keys[mi], sizeof(keys[mi]));
                     strlcpy(keys[mi], value, sizeof(keys[mi]));
                     current.message = "Key in RAM. Tap Refresh";
+                    if (!mi && keys[0][0] && !current.ip[0]) auto_find = true;
                 }
             }
             lv_textarea_set_text(address, "");
@@ -544,6 +633,8 @@ static void edit(lv_event_t *event)
             lv_textarea_set_accepted_chars(address, "0123456789.");
             editing_key = false;
             render();
+            if (!mi && keys[0][0] && current.ip[0] && lv_event_get_code(event) == LV_EVENT_READY)
+                start_query(connect_btn);
             return;
         }
         if (lv_event_get_code(event) == LV_EVENT_CANCEL) lv_textarea_set_text(address, current.ip);
@@ -583,6 +674,8 @@ void purifier_create(lv_obj_t *page)
         nvs_close(h);
     }
     current = saved[0];
+    strlcpy(philips_ip, current.ip, sizeof(philips_ip));
+    auto_find = true;
     selector[0] = button("Philips", 10, 4, 108, select_device);
     selector[1] = button("Mi 3/3H", 125, 4, 106, select_device);
     lv_obj_set_style_bg_color(selector[1], lv_color_hex(0x28354A), 0);

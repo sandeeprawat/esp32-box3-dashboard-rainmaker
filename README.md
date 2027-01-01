@@ -57,7 +57,9 @@ To verify, deploy one new version and confirm it survives a second restart. On a
 
 ## Widgets
 
-**Purifier (experimental):** Select **Philips** (AC2958) or **Mi 3/3H**. Tap **Find** for local discovery or enter the device's IPv4 address on the same subnet. A discovery reply is only a candidate; some devices do not answer broadcasts. **Key** accepts the Philips local CoAP protocol passphrase or a 32-hex-digit Mi local device token, not your Wi-Fi or account password. Enter it on the BOX-3, then tap **Refresh**. Keys stay in RAM until reboot. Only confirmed addresses are saved, separately for each device.
+**Purifier (experimental):** Opening the tab starts Philips AC2958 discovery once Wi-Fi is ready. **Find** retries the last verified address, checks Philips-compatible entries in the local network cache and tries subnet and local broadcasts. The BOX-3 sends a CoAP sync request and requests status with Observe enabled. Existing builds must enable `CONFIG_LWIP_IP4_REASSEMBLY` for fragmented replies. Discovery never sends a power command. Both devices must be on the same LAN without client isolation; some routers and purifiers suppress broadcasts.
+
+If a Philips candidate responds, the widget fills in its address. Use **Key** to enter the Philips CoAP protocol passphrase, not a Wi-Fi or Air+ password. The widget checks the model before enabling power. For **Mi 3/3H**, tap **Find**, enter its 32-hex-digit local device token and tap **Refresh**. Manual IP entry remains available. Keys stay in RAM until reboot. Only confirmed addresses are saved, separately for each device.
 
 Power controls require a matching model and successful local status response. The widget reads back power after each change and shows PM2.5 when reported. It does not use RainMaker, a PC, or a cloud bridge for purifier control. Local protocol references: [Philips AC29xx](https://github.com/kongo09/philips-airpurifier-coap) and [Mi 3/3H](https://github.com/rytilahti/python-miio/blob/master/miio/integrations/zhimi/airpurifier/airpurifier_miot.py).
 
