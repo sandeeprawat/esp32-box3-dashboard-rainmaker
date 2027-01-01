@@ -1,4 +1,5 @@
 #include "purifier.h"
+#include "philips_protocol.h"
 #include "widgets.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +31,7 @@ typedef struct {
 } device_t;
 static lv_obj_t *panel, *address, *keyboard, *status, *power, *find, *connect_btn, *selector[2], *auth;
 static bool mi, editing_key;
-static char keys[2][65];
+static char mi_token[33];
 static device_t saved[2];
 static QueueHandle_t replies;
 static portMUX_TYPE ip_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -61,11 +62,9 @@ static bool digest(const char *data, size_t n, char *out)
 // Philips CoAP envelope: 8 ASCII counter digits, padded CBC data in hex, SHA-256 in hex.
 static bool transform(const char *counter, unsigned char *data, size_t size, int mode)
 {
-    const char *prefix = keys[0];
-    if (!prefix[0]) return false;
-    unsigned char input[72], hash[16];
-    size_t length = strlen(prefix);
-    memcpy(input, prefix, length);
+    const size_t length = sizeof(philips_prefix) - 1;
+    unsigned char input[sizeof(philips_prefix) - 1 + 8], hash[16];
+    memcpy(input, philips_prefix, length);
     memcpy(input + length, counter, 8);
     if (mbedtls_md5(input, length+8, hash)) return false;
     char material[32];
@@ -124,7 +123,7 @@ static bool local_host(uint32_t addr, const esp_netif_ip_info_t *net)
            (addr & mask) == (net->ip.addr & mask) && (ntohl(addr) >> 24) < 224;
 }
 
-// One non-confirmable request per operation. The socket is closed after readback, not kept observing.
+// Cancel each one-shot observation using the same endpoint, token and URI.
 static int exchange_coap(int fd, const esp_netif_ip_info_t *net, struct sockaddr_in *peer,
                          const char *path, const char *body, char *buf)
 {
@@ -152,7 +151,7 @@ static int exchange_coap(int fd, const esp_netif_ip_info_t *net, struct sockaddr
         n += strlen(body);
     }
     if (sendto(fd, req, n, 0, (struct sockaddr *)peer, sizeof(*peer)) != n) return -1;
-    int64_t until = esp_timer_get_time() + (broadcast ? 1200000 : 2500000);
+    int64_t until = esp_timer_get_time() + (broadcast ? 1600000 : 3000000);
     while (esp_timer_get_time() < until) {
         struct sockaddr_in from;
         socklen_t size = sizeof(from);
@@ -181,6 +180,13 @@ static int exchange_coap(int fd, const esp_netif_ip_info_t *net, struct sockaddr
         if (sync && (bytes != 8 || strspn(buf, "0123456789ABCDEFabcdef") != 8)) continue;
         if (!body && (bytes < 104 || (bytes-72)%32 || strspn(buf, "0123456789ABCDEF") != (size_t)bytes)) continue;
         *peer = from;
+        if (!body) {
+            esp_fill_random(req + 2, 2);
+            memmove(req + 10, req + 9, n - 9);
+            req[8] = 0x61;
+            req[9] = 1;
+            sendto(fd, req, n + 1, 0, (struct sockaddr *)peer, sizeof(*peer));
+        }
         return bytes;
     }
     return -1;
@@ -191,6 +197,17 @@ static bool philips_sync(int fd, const esp_netif_ip_info_t *net, struct sockaddr
     char counter[9];
     snprintf(counter, sizeof(counter), "%08X", (unsigned)esp_random());
     return exchange_coap(fd, net, peer, "sync", counter, buf) == 8;
+}
+
+static int philips_status(int fd, const esp_netif_ip_info_t *net, struct sockaddr_in *peer, char *buf)
+{
+    int len = exchange_coap(fd, net, peer, "status", NULL, buf);
+    if (len < 0 && local_host(peer->sin_addr.s_addr, net)) {
+        ESP_LOGI("purifier", "Retrying direct Philips status");
+        philips_sync(fd, net, peer, buf);
+        len = exchange_coap(fd, net, peer, "status", NULL, buf);
+    }
+    return len;
 }
 
 static bool set_power(int fd, const esp_netif_ip_info_t *net, struct sockaddr_in *peer,
@@ -326,13 +343,13 @@ static const char *query_mi(device_t *d, int fd, struct sockaddr_in *peer, const
         break;
     }
     inet_ntop(AF_INET, &peer->sin_addr, d->ip, sizeof(d->ip));
-    if (strlen(keys[1]) != 32) return "Mi candidate. Set local token";
+    if (strlen(mi_token) != 32) return "Mi candidate. Set local token";
     memcpy(session->id, packet+8, 4);
     memcpy(&session->stamp, packet+12, 4);
     session->stamp = ntohl(session->stamp);
     session->started = esp_timer_get_time();
     for (int i = 0; i < 16; i++) {
-        char byte[] = {keys[1][2*i], keys[1][2*i+1], 0};
+        char byte[] = {mi_token[2*i], mi_token[2*i+1], 0};
         session->token[i] = strtoul(byte, NULL, 16);
     }
     if (mbedtls_md5(session->token, 16, session->key)) return "Mi setup failed";
@@ -394,8 +411,10 @@ static const char *find_philips(device_t *d, int fd, const esp_netif_ip_info_t *
 {
     candidates_t list = {0};
     struct in_addr saved_addr = {0};
-    if (inet_pton(AF_INET, philips_ip, &saved_addr) == 1 && local_host(saved_addr.s_addr, net))
+    if (inet_pton(AF_INET, philips_ip, &saved_addr) == 1 && local_host(saved_addr.s_addr, net)) {
         list.addr[list.count++] = saved_addr.s_addr;
+        strlcpy(d->ip, philips_ip, sizeof(d->ip));
+    }
     tcpip_callback_wait(cached_philips, &list);
     int direct = list.count;
     list.addr[list.count++] = net->ip.addr | ~net->netmask.addr;
@@ -407,12 +426,8 @@ static const char *find_philips(device_t *d, int fd, const esp_netif_ip_info_t *
         peer.sin_addr.s_addr = list.addr[i];
         bool synced = philips_sync(fd, net, &peer, buf);
         if (!synced && i < direct && list.addr[i] != saved_addr.s_addr) continue;
-        int len = exchange_coap(fd, net, &peer, "status", NULL, buf);
+        int len = philips_status(fd, net, &peer, buf);
         if (len < 0) continue;
-        if (!keys[0][0]) {
-            inet_ntop(AF_INET, &peer.sin_addr, d->ip, sizeof(d->ip));
-            return "Philips candidate. Set CoAP key";
-        }
         if (!decode(buf, len) || !parse_status(d, buf+8)) {
             incompatible = true;
             continue;
@@ -420,7 +435,8 @@ static const char *find_philips(device_t *d, int fd, const esp_netif_ip_info_t *
         inet_ntop(AF_INET, &peer.sin_addr, d->ip, sizeof(d->ip));
         return NULL;
     }
-    return incompatible ? "Check Philips model and key" : "No reply. Check Wi-Fi, then Find";
+    if (incompatible) return "No verified Philips AC2958";
+    return d->ip[0] ? "No reply. Tap Refresh to retry" : "No reply. Check Wi-Fi, then Find";
 }
 
 static const char *query(device_t *d, int fd, char *buf)
@@ -453,18 +469,23 @@ static const char *query(device_t *d, int fd, char *buf)
     int desired = d->power;
     char previous[32];
     strlcpy(previous, d->model, sizeof(previous));
-    int len = exchange_coap(fd, &net, &peer, "status", NULL, buf);
+    int len = philips_status(fd, &net, &peer, buf);
     if (len < 0) return "No reply. Tap Find to reconnect";
     inet_ntop(AF_INET, &peer.sin_addr, d->ip, sizeof(d->ip));
-    if (!keys[0][0]) return "Set local CoAP passphrase";
     if (!decode(buf, len) || !parse_status(d, buf+8)) return "No verified Philips AC2958";
     if (desired != READ && desired != d->power) {
         if (strcmp(previous, d->model)) return "Device changed. Reconnect";
-        if (!set_power(fd, &net, &peer, buf, desired)) return "Control failed. Refresh";
-        vTaskDelay(pdMS_TO_TICKS(600));
-        len = exchange_coap(fd, &net, &peer, "status", NULL, buf);
-        if (!decode(buf, len) || !parse_status(d, buf+8) || d->power != desired)
-            return "Power not confirmed. Refresh";
+        bool accepted = set_power(fd, &net, &peer, buf, desired);
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            vTaskDelay(pdMS_TO_TICKS(600 * (attempt + 1)));
+            len = exchange_coap(fd, &net, &peer, "status", NULL, buf);
+            if (len < 0) continue;
+            if (!decode(buf, len) || !parse_status(d, buf+8) || strcmp(previous, d->model))
+                return "Device changed. Reconnect";
+            if (d->power == desired) return NULL;
+            if (!accepted && attempt == 0) accepted = set_power(fd, &net, &peer, buf, desired);
+        }
+        return accepted ? "Power not confirmed. Refresh" : "Control failed. Refresh";
     }
     return NULL;
 }
@@ -545,9 +566,10 @@ static void run(lv_event_t *event)
 
 static void render(void)
 {
+    lv_obj_set_hidden(auth, !mi);
     lv_textarea_set_text(address, current.ip);
     lv_textarea_set_placeholder_text(address, mi ? "Mi 3/3H IP" : "Philips AC2958 IP");
-    lv_label_set_text(lv_obj_get_child(power, 0), "Power");
+    lv_label_set_text(lv_obj_get_child(power, 0), "Unavailable");
     if (current.message) lv_label_set_text(status, current.message);
     else if (!current.model[0]) lv_label_set_text(status, "Find on Wi-Fi or enter local IP");
     else {
@@ -592,7 +614,7 @@ static void edit(lv_event_t *event)
         lv_obj_align(keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
         lv_obj_add_event_cb(keyboard, edit, LV_EVENT_READY, NULL);
         lv_obj_add_event_cb(keyboard, edit, LV_EVENT_CANCEL, NULL);
-        editing_key = lv_event_get_target(event) == auth;
+        editing_key = mi && lv_event_get_target(event) == auth;
         lv_obj_set_y(address, 4);
         lv_obj_set_hidden(selector[0], true);
         lv_obj_set_hidden(selector[1], true);
@@ -600,9 +622,9 @@ static void edit(lv_event_t *event)
         if (editing_key) {
             lv_textarea_set_text(address, "");
             lv_textarea_set_password_mode(address, true);
-            lv_textarea_set_max_length(address, mi ? 32 : 64);
-            lv_textarea_set_accepted_chars(address, mi ? "0123456789abcdefABCDEF" : NULL);
-            lv_textarea_set_placeholder_text(address, mi ? "Mi token (32 hex)" : "CoAP passphrase");
+            lv_textarea_set_max_length(address, 32);
+            lv_textarea_set_accepted_chars(address, "0123456789abcdefABCDEF");
+            lv_textarea_set_placeholder_text(address, "Mi token (32 hex)");
         }
         lv_keyboard_set_mode(keyboard, editing_key ? LV_KEYBOARD_MODE_TEXT_LOWER : LV_KEYBOARD_MODE_NUMBER);
         lv_obj_set_state(power, LV_STATE_DISABLED, true);
@@ -614,17 +636,16 @@ static void edit(lv_event_t *event)
         lv_obj_set_y(address, 49);
         lv_obj_set_hidden(selector[0], false);
         lv_obj_set_hidden(selector[1], false);
-        lv_obj_set_hidden(auth, false);
+        lv_obj_set_hidden(auth, !mi);
         if (editing_key) {
             const char *value = lv_textarea_get_text(address);
             if (lv_event_get_code(event) == LV_EVENT_READY) {
                 current.model[0] = 0;
-                if (mi && strlen(value) != 32) current.message = "Mi requires 32 hex digits";
+                if (strlen(value) != 32) current.message = "Mi requires 32 hex digits";
                 else {
-                    mbedtls_platform_zeroize(keys[mi], sizeof(keys[mi]));
-                    strlcpy(keys[mi], value, sizeof(keys[mi]));
-                    current.message = "Key in RAM. Tap Refresh";
-                    if (!mi && keys[0][0] && !current.ip[0]) auto_find = true;
+                    mbedtls_platform_zeroize(mi_token, sizeof(mi_token));
+                    strlcpy(mi_token, value, sizeof(mi_token));
+                    current.message = "Token in RAM. Tap Refresh";
                 }
             }
             lv_textarea_set_text(address, "");
@@ -633,8 +654,6 @@ static void edit(lv_event_t *event)
             lv_textarea_set_accepted_chars(address, "0123456789.");
             editing_key = false;
             render();
-            if (!mi && keys[0][0] && current.ip[0] && lv_event_get_code(event) == LV_EVENT_READY)
-                start_query(connect_btn);
             return;
         }
         if (lv_event_get_code(event) == LV_EVENT_CANCEL) lv_textarea_set_text(address, current.ip);
@@ -679,7 +698,8 @@ void purifier_create(lv_obj_t *page)
     selector[0] = button("Philips", 10, 4, 108, select_device);
     selector[1] = button("Mi 3/3H", 125, 4, 106, select_device);
     lv_obj_set_style_bg_color(selector[1], lv_color_hex(0x28354A), 0);
-    auth = button("Key", 238, 4, 72, edit);
+    auth = button("Token", 238, 4, 72, edit);
+    lv_obj_set_hidden(auth, true);
     address = lv_textarea_create(page);
     lv_textarea_set_one_line(address, true);
     lv_textarea_set_max_length(address, 15);
@@ -691,7 +711,7 @@ void purifier_create(lv_obj_t *page)
     lv_obj_add_event_cb(address, edit, LV_EVENT_CLICKED, NULL);
     find = button("Find", 224, 50, 85, run);
     connect_btn = button("Refresh", 12, 146, 140, run);
-    power = button("Power", 166, 146, 140, run);
+    power = button("Unavailable", 166, 146, 140, run);
     status = lv_label_create(page);
     lv_obj_set_width(status, 310);
     lv_obj_set_style_text_align(status, LV_TEXT_ALIGN_CENTER, 0);
